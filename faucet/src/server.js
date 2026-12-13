@@ -6,6 +6,10 @@
 //   - otherwise: needs `Authorization: Bearer <Privy access token>` and a
 //     signature by `address` of "Inkstub gas for <privy user id>", so a login
 //     can only fund a wallet it controls.
+//
+// GET/POST /pair/<id>  a short-lived mailbox for pairing a new agent with inkstub.app:
+//   the page posts {owner, box} (box: the content key sealed to the agent), the agent
+//   posts {sig} (its consent to write for owner). Each field is written once; gone after 15 min.
 // A wallet is topped up to GRANT only when it holds less than LOW, and each
 // owner (an agent's owner, or a Privy login) gets at most DAILY a day.
 import http from 'node:http'
@@ -74,10 +78,31 @@ async function grant(req, body) {
   return [200, await topUp(address, did)]
 }
 
+const PAIR_TTL = 15 * 60 * 1000
+const pairs = new Map() // id -> { at, owner?, box?, sig? }
+function pair(method, id, body) {
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return [400, { error: 'bad id' }]
+  for (const [k, v] of pairs) if (Date.now() - v.at > PAIR_TTL) pairs.delete(k)
+  const p = pairs.get(id) ?? { at: Date.now() }
+  if (method === 'POST') {
+    for (const k of ['owner', 'box', 'sig']) {
+      const v = body[k]
+      if (v == null) continue
+      if (typeof v !== 'string' || v.length > 4096) return [400, { error: `bad ${k}` }]
+      if (p[k] != null && p[k] !== v) return [409, { error: `${k} already set` }]
+      p[k] = v
+    }
+    if (pairs.size > 10000 && !pairs.has(id)) return [503, { error: 'busy' }]
+    pairs.set(id, p)
+  }
+  const { at, ...out } = p
+  return [200, out]
+}
+
 const cors = {
   'access-control-allow-origin': '*',
   'access-control-allow-headers': 'authorization, content-type',
-  'access-control-allow-methods': 'POST, OPTIONS',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
 }
 
 http
@@ -88,10 +113,15 @@ http
     }
     if (req.method === 'OPTIONS') return send(204, {})
     if (req.method === 'GET' && req.url === '/healthz') return send(200, { ok: true })
-    if (req.method !== 'POST' || req.url !== '/grant') return send(404, { error: 'not found' })
+    const m = req.url.match(/^\/pair\/([^/?]+)$/)
+    if (!m && (req.method !== 'POST' || req.url !== '/grant')) return send(404, { error: 'not found' })
     let raw = ''
-    for await (const c of req) raw += c
+    for await (const c of req) {
+      raw += c
+      if (raw.length > 16384) return send(413, { error: 'too large' })
+    }
     try {
+      if (m) return send(...pair(req.method, m[1], JSON.parse(raw || '{}')))
       const [code, out] = await grant(req, JSON.parse(raw || '{}'))
       send(code, out)
     } catch (e) {
