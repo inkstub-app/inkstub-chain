@@ -1,6 +1,7 @@
 # Blockscout, the chain's explorer at https://scan.inkstub.app.
 # 9.0.2 / v2.3.5 are the newest images Blockscout publishes publicly.
 # The tunnel sends /api, /socket and /sitemap.xml to the backend, everything else to the frontend.
+# Tab icons: ConfigMap scan-favicon, made by CD from k8s/scan-favicon/ (烂笔头 icons in place of Blockscout's).
 # Secret `blockscout` (made by hand): DATABASE_PASSWORD, SECRET_KEY_BASE.
 apiVersion: apps/v1
 kind: StatefulSet
@@ -125,7 +126,9 @@ spec:
   replicas: 1
   selector: { matchLabels: { app: blockscout-frontend } }
   template:
-    metadata: { labels: { app: blockscout-frontend } }
+    metadata:
+      labels: { app: blockscout-frontend }
+      annotations: { inkstub/favicon: "__FAVICON__" }
     spec:
       nodeSelector: { kubernetes.io/hostname: __NODE__ }
       containers:
@@ -139,6 +142,10 @@ spec:
             - { name: NEXT_PUBLIC_APP_HOST, value: scan.inkstub.app }
             - { name: NEXT_PUBLIC_APP_PROTOCOL, value: https }
             - { name: NEXT_PUBLIC_NETWORK_NAME, value: Inkstub }
+            - { name: NEXT_PUBLIC_NETWORK_LOGO, value: "https://inkstub.app/scan-logo.svg" }
+            - { name: NEXT_PUBLIC_NETWORK_LOGO_DARK, value: "https://inkstub.app/scan-logo.svg" }
+            - { name: NEXT_PUBLIC_NETWORK_ICON, value: "https://inkstub.app/favicon.svg" }
+            - { name: NEXT_PUBLIC_NETWORK_ICON_DARK, value: "https://inkstub.app/favicon.svg" }
             - { name: NEXT_PUBLIC_NETWORK_SHORT_NAME, value: Inkstub }
             - { name: NEXT_PUBLIC_NETWORK_ID, value: "79111" }
             - { name: NEXT_PUBLIC_NETWORK_CURRENCY_NAME, value: Inkstub Gas }
@@ -150,6 +157,8 @@ spec:
             - { name: NEXT_PUBLIC_API_SPEC_URL, value: "https://raw.githubusercontent.com/blockscout/blockscout-api-v2-swagger/main/swagger.yaml" }
           ports: [{ containerPort: 3000 }]
           resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 1Gi } }
+          volumeMounts: [{ name: favicon, mountPath: /app/public/assets/favicon }]
+      volumes: [{ name: favicon, configMap: { name: scan-favicon } }]
 ---
 apiVersion: v1
 kind: Service
