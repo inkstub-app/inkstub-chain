@@ -107,6 +107,7 @@ spec:
           env:
             - { name: SMART_CONTRACT_VERIFIER__SERVER__HTTP__ADDR, value: "0.0.0.0:8050" }
             - { name: SMART_CONTRACT_VERIFIER__SERVER__GRPC__ENABLED, value: "false" }
+            - { name: SMART_CONTRACT_VERIFIER__COMPILERS__EXECUTION__TYPE, value: native }
           ports: [{ containerPort: 8050 }]
           resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 2Gi } }
 ---
