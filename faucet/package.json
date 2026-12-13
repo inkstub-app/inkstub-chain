@@ -1,0 +1,7 @@
+{
+  "name": "inkstub-faucet",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": { "jose": "^6.0.0", "viem": "^2.30.0" }
+}

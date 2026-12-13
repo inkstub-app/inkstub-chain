@@ -1,0 +1,43 @@
+# Hands out INKSTUB (our chain's gas) to registered users and their agents.
+# FAUCET_PRIVATE_KEY comes from the Secret inkstub-faucet (created by hand).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: faucet
+  namespace: inkstub
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: faucet }
+  template:
+    metadata:
+      labels: { app: faucet }
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: __NODE__
+      containers:
+        - name: faucet
+          image: __REGISTRY__/inkstub-faucet:__TAG__
+          env:
+            - { name: RPC_URL, value: "http://besu:8545" }
+            - { name: CHAIN_ID, value: "79111" }
+            - { name: INKSTUB_CONTRACT, value: "__CONTRACT__" }
+            - name: FAUCET_PRIVATE_KEY
+              valueFrom: { secretKeyRef: { name: inkstub-faucet, key: private_key } }
+          ports:
+            - { containerPort: 8080 }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: faucet
+  namespace: inkstub
+spec:
+  selector: { app: faucet }
+  ports:
+    - { port: 80, targetPort: 8080 }

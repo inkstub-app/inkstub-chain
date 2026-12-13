@@ -1,0 +1,130 @@
+# Blockscout, the chain's explorer at https://scan.inkstub.app.
+# 9.0.2 / v2.3.5 are the newest images Blockscout publishes publicly.
+# The tunnel sends /api, /socket and /sitemap.xml to the backend, everything else to the frontend.
+# Secret `blockscout` (made by hand): DATABASE_PASSWORD, SECRET_KEY_BASE.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: blockscout-db, namespace: inkstub }
+spec:
+  serviceName: blockscout-db
+  replicas: 1
+  selector: { matchLabels: { app: blockscout-db } }
+  template:
+    metadata: { labels: { app: blockscout-db } }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: __NODE__ }
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          args: [-c, max_connections=200]
+          env:
+            - { name: POSTGRES_USER, value: blockscout }
+            - { name: POSTGRES_DB, value: blockscout }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: blockscout, key: DATABASE_PASSWORD } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports: [{ containerPort: 5432 }]
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources: { requests: { storage: 10Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: blockscout-db, namespace: inkstub }
+spec:
+  selector: { app: blockscout-db }
+  ports: [{ port: 5432 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: blockscout, namespace: inkstub }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: blockscout } }
+  template:
+    metadata: { labels: { app: blockscout } }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: __NODE__ }
+      containers:
+        - name: backend
+          image: ghcr.io/blockscout/blockscout:9.0.2
+          command: [sh, -c, 'bin/blockscout eval "Elixir.Explorer.ReleaseTasks.create_and_migrate()" && bin/blockscout start']
+          env:
+            - name: DATABASE_PASSWORD
+              valueFrom: { secretKeyRef: { name: blockscout, key: DATABASE_PASSWORD } }
+            - { name: DATABASE_URL, value: "postgresql://blockscout:$(DATABASE_PASSWORD)@blockscout-db:5432/blockscout" }
+            - name: SECRET_KEY_BASE
+              valueFrom: { secretKeyRef: { name: blockscout, key: SECRET_KEY_BASE } }
+            - { name: ECTO_USE_SSL, value: "false" }
+            - { name: POOL_SIZE, value: "20" }
+            - { name: POOL_SIZE_API, value: "10" }
+            - { name: ETHEREUM_JSONRPC_VARIANT, value: besu }
+            - { name: ETHEREUM_JSONRPC_HTTP_URL, value: "http://besu:8545" }
+            - { name: ETHEREUM_JSONRPC_TRACE_URL, value: "http://besu:8545" }
+            - { name: CHAIN_ID, value: "79111" }
+            - { name: COIN, value: INKSTUB }
+            - { name: COIN_NAME, value: INKSTUB }
+            - { name: NETWORK, value: Inkstub }
+            - { name: PORT, value: "4000" }
+            - { name: API_V2_ENABLED, value: "true" }
+            - { name: DISABLE_MARKET, value: "true" }
+            - { name: ACCOUNT_ENABLED, value: "false" }
+            - { name: MICROSERVICE_SC_VERIFIER_ENABLED, value: "false" }
+            - { name: INDEXER_DISABLE_INTERNAL_TRANSACTIONS_FETCHER, value: "true" }
+            - { name: INDEXER_DISABLE_PENDING_TRANSACTIONS_FETCHER, value: "true" }
+            - { name: INDEXER_DISABLE_BLOCK_REWARD_FETCHER, value: "true" }
+            - { name: INDEXER_DISABLE_WITHDRAWALS_FETCHER, value: "true" }
+          ports: [{ containerPort: 4000 }]
+          resources: { requests: { cpu: 200m, memory: 1Gi }, limits: { memory: 3Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: blockscout, namespace: inkstub }
+spec:
+  selector: { app: blockscout }
+  ports: [{ port: 4000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: blockscout-frontend, namespace: inkstub }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: blockscout-frontend } }
+  template:
+    metadata: { labels: { app: blockscout-frontend } }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: __NODE__ }
+      containers:
+        - name: frontend
+          image: ghcr.io/blockscout/frontend:v2.3.5
+          env:
+            - { name: NEXT_PUBLIC_API_HOST, value: scan.inkstub.app }
+            - { name: NEXT_PUBLIC_API_PROTOCOL, value: https }
+            - { name: NEXT_PUBLIC_API_WEBSOCKET_PROTOCOL, value: wss }
+            - { name: NEXT_PUBLIC_API_BASE_PATH, value: / }
+            - { name: NEXT_PUBLIC_APP_HOST, value: scan.inkstub.app }
+            - { name: NEXT_PUBLIC_APP_PROTOCOL, value: https }
+            - { name: NEXT_PUBLIC_NETWORK_NAME, value: Inkstub }
+            - { name: NEXT_PUBLIC_NETWORK_SHORT_NAME, value: Inkstub }
+            - { name: NEXT_PUBLIC_NETWORK_ID, value: "79111" }
+            - { name: NEXT_PUBLIC_NETWORK_CURRENCY_NAME, value: Inkstub Gas }
+            - { name: NEXT_PUBLIC_NETWORK_CURRENCY_SYMBOL, value: INKSTUB }
+            - { name: NEXT_PUBLIC_NETWORK_CURRENCY_DECIMALS, value: "18" }
+            - { name: NEXT_PUBLIC_NETWORK_RPC_URL, value: "https://rpc.inkstub.app" }
+            - { name: NEXT_PUBLIC_IS_TESTNET, value: "false" }
+            - { name: NEXT_PUBLIC_HOMEPAGE_CHARTS, value: "[]" }
+            - { name: NEXT_PUBLIC_API_SPEC_URL, value: "https://raw.githubusercontent.com/blockscout/blockscout-api-v2-swagger/main/swagger.yaml" }
+          ports: [{ containerPort: 3000 }]
+          resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 1Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: blockscout-frontend, namespace: inkstub }
+spec:
+  selector: { app: blockscout-frontend }
+  ports: [{ port: 3000 }]

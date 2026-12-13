@@ -1,0 +1,26 @@
+name: CD
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: [self-hosted, local-k8s, inkstub]
+    env:
+      REGISTRY: ${{ secrets.REGISTRY }}
+      NODE: ${{ secrets.NODE }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push the faucet
+        run: |
+          docker build -t $REGISTRY/inkstub-faucet:${{ github.sha }} faucet
+          docker push $REGISTRY/inkstub-faucet:${{ github.sha }}
+      - name: Apply
+        run: |
+          fill() { sed -e "s#__REGISTRY__#$REGISTRY#g" -e "s#__NODE__#$NODE#g" -e "s#__TAG__#${{ github.sha }}#" -e "s#__CONTRACT__#$(cat chain/contract.txt)#" "$1"; }
+          kubectl apply -f k8s/namespace.yml
+          fill k8s/besu.yml | kubectl apply -f -
+          fill k8s/faucet.yml | kubectl apply -f -
+          fill k8s/blockscout.yml | kubectl apply -f -
+          kubectl -n inkstub rollout status statefulset/besu --timeout=300s
+          kubectl -n inkstub rollout status deploy/faucet --timeout=180s
