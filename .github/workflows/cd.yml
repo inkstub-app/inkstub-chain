@@ -21,6 +21,7 @@ jobs:
           kubectl apply -f k8s/namespace.yml
           fill k8s/besu.yml | kubectl apply -f -
           fill k8s/faucet.yml | kubectl apply -f -
-          fill k8s/blockscout.yml | kubectl apply -f -
+          kubectl -n inkstub create configmap scan-favicon --from-file=k8s/scan-favicon --dry-run=client -o yaml | kubectl apply -f -
+          fill k8s/blockscout.yml | sed "s#__FAVICON__#$(cat k8s/scan-favicon/* | sha256sum | cut -c1-12)#" | kubectl apply -f -
           kubectl -n inkstub rollout status statefulset/besu --timeout=300s
           kubectl -n inkstub rollout status deploy/faucet --timeout=180s
