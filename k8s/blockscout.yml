@@ -74,7 +74,9 @@ spec:
             - { name: API_V2_ENABLED, value: "true" }
             - { name: DISABLE_MARKET, value: "true" }
             - { name: ACCOUNT_ENABLED, value: "false" }
-            - { name: MICROSERVICE_SC_VERIFIER_ENABLED, value: "false" }
+            - { name: MICROSERVICE_SC_VERIFIER_ENABLED, value: "true" }
+            - { name: MICROSERVICE_SC_VERIFIER_URL, value: "http://sc-verifier:8050/" }
+            - { name: MICROSERVICE_SC_VERIFIER_TYPE, value: sc_verifier }
             - { name: INDEXER_DISABLE_INTERNAL_TRANSACTIONS_FETCHER, value: "true" }
             - { name: INDEXER_DISABLE_PENDING_TRANSACTIONS_FETCHER, value: "true" }
             - { name: INDEXER_DISABLE_BLOCK_REWARD_FETCHER, value: "true" }
@@ -88,6 +90,32 @@ metadata: { name: blockscout, namespace: inkstub }
 spec:
   selector: { app: blockscout }
   ports: [{ port: 4000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: sc-verifier, namespace: inkstub }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: sc-verifier } }
+  template:
+    metadata: { labels: { app: sc-verifier } }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: __NODE__ }
+      containers:
+        - name: verifier
+          image: ghcr.io/blockscout/smart-contract-verifier:v1.11.2
+          env:
+            - { name: SMART_CONTRACT_VERIFIER__SERVER__HTTP__ADDR, value: "0.0.0.0:8050" }
+            - { name: SMART_CONTRACT_VERIFIER__SERVER__GRPC__ENABLED, value: "false" }
+          ports: [{ containerPort: 8050 }]
+          resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 2Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: sc-verifier, namespace: inkstub }
+spec:
+  selector: { app: sc-verifier }
+  ports: [{ port: 8050 }]
 ---
 apiVersion: apps/v1
 kind: Deployment
