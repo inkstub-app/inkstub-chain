@@ -63,6 +63,7 @@ spec:
             - --rpc-http-host=0.0.0.0
             - --rpc-http-api=ETH,NET,WEB3
             - --rpc-http-cors-origins=*
+            - --rpc-max-logs-range=0
             - --host-allowlist=*
             - --min-gas-price=100000000
             - --min-priority-fee=100000000
