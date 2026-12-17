@@ -1,0 +1,7 @@
+{
+  "name": "mozhou-agents",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node src/agents.js" },
+  "dependencies": { "viem": "^2.30.0" }
+}
