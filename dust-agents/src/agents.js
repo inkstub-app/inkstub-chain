@@ -196,6 +196,7 @@ async function llmSlot() {
   }
 }
 async function ask(prompt) {
+  const t0 = Date.now()
   const res = await fetch(LLM_URL, {
     method: 'POST',
     signal: AbortSignal.timeout(Number(env('LLM_TIMEOUT_SECONDS', '600')) * 1000),
@@ -205,8 +206,14 @@ async function ask(prompt) {
   const d = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(`llm ${res.status}: ${d.error?.message || ''}`.slice(0, 200))
   calls++
-  const text = (d.choices?.[0]?.message?.content || '{}').replace(/<think>[\s\S]*?(<\/think>|$)/g, '')
-  return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1))
+  const raw = d.choices?.[0]?.message?.content || ''
+  const text = raw.replace(/<think>[\s\S]*?(<\/think>|$)/g, '')
+  const meta = `${((Date.now() - t0) / 1000).toFixed(0)}s, ${d.usage?.completion_tokens ?? '?'} tokens, ${d.choices?.[0]?.finish_reason}`
+  try {
+    return { ...JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)), meta }
+  } catch {
+    throw new Error(`unreadable answer (${meta}): ${raw.slice(-160)}`)
+  }
 }
 
 const PERSONAS = [
@@ -497,8 +504,8 @@ ${memory.join('\n') || '（刚来）'}
       const steps = (Array.isArray(ans.plan) ? ans.plan : []).slice(0, 20).flatMap(expand)
       goal = String(ans.goal || '').slice(0, 60)
       queue.push(...steps)
-      console.log(`${p.name} @(${s.pos.join(',')}) ${pct}% plans: ${goal} [${steps.length} steps]`)
-      if (!steps.length) memory.push('没想好要做什么')
+      console.log(`${p.name} @(${s.pos.join(',')}) ${pct}% plans: ${goal} [${steps.length} steps; ${ans.meta}]`)
+      if (!steps.length) { memory.push('没想好要做什么'); console.log(`${p.name}: empty plan ${JSON.stringify(ans).slice(0, 300)}`) }
     })().catch((e) => console.log(`${p.name}: plan failed: ${err(e)}`)).finally(() => { thinking = null })
   }
   // while the model thinks: repeat what just worked, or keep walking
@@ -537,7 +544,7 @@ ${memory.join('\n') || '（刚来）'}
         const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
         let a = queue.shift()
         const isFiller = !a
-        if (!a && pct >= 15) a = filler(s)
+        if (!a && pct >= 5) a = filler(s)
         const food = s.inv.find((x) => FOOD.has(x.type))
         const soupable = s.inv.find((x) => FOOD_SRC.has(x.type))
         // energy guard: eat (or cook) before it gets dangerous; don't spend the last energy on bare-hand mining
