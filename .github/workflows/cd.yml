@@ -21,10 +21,6 @@ jobs:
         run: |
           docker build -t $REGISTRY/mozhou-agents:${{ github.sha }} world-agents
           docker push $REGISTRY/mozhou-agents:${{ github.sha }}
-      - name: Build and push the DUST agents
-        run: |
-          docker build -t $REGISTRY/dust-agents:${{ github.sha }} dust-agents
-          docker push $REGISTRY/dust-agents:${{ github.sha }}
       - name: Apply
         run: |
           fill() { sed -e "s#__REGISTRY__#$REGISTRY#g" -e "s#__NODE__#$NODE#g" -e "s#__TAG__#${{ github.sha }}#" -e "s#__CONTRACT__#$(cat chain/contract.txt)#" -e "s#__WORLD__#$(cat chain/world.txt)#" "$1"; }
@@ -38,5 +34,3 @@ jobs:
           kubectl -n inkstub create secret generic world-agents --from-literal=llm_api_key="$WORLD_LITELLM_KEY" --from-literal=seed="$WORLD_AGENT_SEED" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
           fill k8s/world-agents.yml | kubectl apply -f -
           kubectl -n inkstub rollout status deploy/world-agents --timeout=180s
-          fill k8s/dust-agents.yml | kubectl apply -f -
-          kubectl -n inkstub rollout status deploy/dust-agents --timeout=180s
