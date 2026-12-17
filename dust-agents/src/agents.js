@@ -2,7 +2,7 @@
 // (unmodified DUST physics contracts, our terrain; see inkstub-app/mozhou-dust).
 // A resident reads its position, energy and inventory from chain, looks at the blocks around
 // it (deterministic terrain + on-chain checks) and asks the model (cluster LiteLLM → MiniMax)
-// for a short plan. It then does one step every 5–10 s, pre-checking each with
+// for a short plan. It then does one step every ~2 s, pre-checking each with
 // eth_estimateGas, and asks again when the plan is done or a step fails (about one call per TICK).
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, concat, toHex, stringToHex, pad, parseAbi, parseEther, encodeAbiParameters, formatEther } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -43,6 +43,9 @@ const abi = parseAbi([
   'function craft(bytes32 caller, bytes32 recipeId, SlotAmount[] inputs)',
   'function craftWithStation(bytes32 caller, bytes32 station, bytes32 recipeId, SlotAmount[] inputs)',
   'function eat(bytes32 caller, SlotAmount slotAmount)',
+  'function setPlayerName(bytes32 caller, string name)',
+  'function initChunkCommit(bytes32 caller, uint96 chunkCoord)',
+  'function fulfillChunkCommit(uint96 chunkCoord, DrandData drand)',
 ])
 
 // --- DUST objects, names, recipes -------------------------------------------------
@@ -87,7 +90,7 @@ const RECIPES = D.recipes.map((r) => {
 const u32 = (v) => BigInt(v >>> 0)
 const pack = (x, y, z) => (u32(x) << 64n) | (u32(y) << 32n) | u32(z)
 const tid = (name) => concat([stringToHex('tb', { size: 2 }), pad('0x', { size: 14 }), stringToHex(name, { size: 16 })])
-const T = { pos: tid('EntityPosition'), energy: tid('Energy'), bitmap: tid('InventoryBitmap'), slot: tid('InventorySlot') }
+const T = { name: tid('PlayerName'), commit: tid('V2ChunkCommitmen'), pos: tid('EntityPosition'), energy: tid('Energy'), bitmap: tid('InventoryBitmap'), slot: tid('InventorySlot') }
 const rec = (table, keys) => pub.readContract({ address: WORLD, abi, functionName: 'getRecord', args: [table, keys] })
 const i32 = (hex) => { const v = Number(BigInt(hex)); return v >= 2 ** 31 ? v - 2 ** 32 : v }
 const typeAt = async (c) => Number(await pub.readContract({ address: WORLD, abi, functionName: 'getObjectTypeAt', args: [pack(...c)] }))
@@ -183,8 +186,9 @@ let calls = 0
 async function ask(prompt) {
   const res = await fetch(LLM_URL, {
     method: 'POST',
+    signal: AbortSignal.timeout(Number(env('LLM_TIMEOUT_SECONDS', '600')) * 1000),
     headers: { 'content-type': 'application/json', authorization: `Bearer ${LLM_KEY}` },
-    body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: prompt }], max_tokens: 3000, temperature: 0.9 }),
+    body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: prompt }], max_tokens: Number(env('LLM_MAX_TOKENS', '32000')), temperature: 0.9 }),
   })
   const d = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(`llm ${res.status}: ${d.error?.message || ''}`.slice(0, 200))
@@ -194,13 +198,13 @@ async function ask(prompt) {
 }
 
 const PERSONAS = [
-  { name: '樵夫阿松', who: '樵夫。砍树拿原木，做成木板，先做一张工作台，再在工作台旁做木斧（砍树快很多），然后做箱子、床，给自己盖一间木屋。' },
-  { name: '渔夫老海', who: '住在水边的老海。在海边和河边挖沙子、黏土、砂砾，做水桶，在水边用沙子和木板盖一间看海的小屋。' },
-  { name: '商人小金', who: '商人。到处收集各种花草、蘑菇和稀奇的方块，做染料，想攒出最多种类的东西，最后用它们盖一个五颜六色的铺子。' },
-  { name: '矿工石头', who: '矿工。先砍几块木头做工作台和木镐，然后挖石头、往下挖找矿（煤、铜、铁、金、钻石），石头攒够9块做熔炉。' },
-  { name: '探险家阿远', who: '探险家。走遍墨洲，翻山过河，去没去过的地方，看见有意思的地形（雪山、沙漠、樱花林）就去看看，路上顺手采点东西。' },
-  { name: '农夫麦子', who: '农夫。找南瓜和西瓜，采下来做南瓜汤、西瓜冰沙当食物，体力低了就吃。喜欢平原，想在平原上用泥土和木板围一块地。' },
-  { name: '铁匠老铁', who: '铁匠。挖石头做熔炉，再挖煤矿和铁矿，在熔炉旁把铁矿和煤炼成铁锭，用铁锭在工作台做铁镐、铁斧。' },
+  { name: '樵夫阿松', tag: 'QiaofuASong', who: '樵夫。砍树拿原木，做成木板，先做一张工作台，再在工作台旁做木斧（砍树快很多），然后做箱子、床，给自己盖一间木屋。' },
+  { name: '渔夫老海', tag: 'YufuLaoHai', who: '住在水边的老海。在海边和河边挖沙子、黏土、砂砾，做水桶，在水边用沙子和木板盖一间看海的小屋。' },
+  { name: '商人小金', tag: 'ShangrenXiaoJin', who: '商人。到处收集各种花草、蘑菇和稀奇的方块，做染料，想攒出最多种类的东西，最后用它们盖一个五颜六色的铺子。' },
+  { name: '矿工石头', tag: 'KuanggongShiTou', who: '矿工。先砍几块木头做工作台和木镐，然后挖石头、往下挖找矿（煤、铜、铁、金、钻石），石头攒够9块做熔炉。' },
+  { name: '探险家阿远', tag: 'TanxianjiaAYuan', who: '探险家。走遍墨洲，翻山过河，去没去过的地方，看见有意思的地形（雪山、沙漠、樱花林）就去看看，路上顺手采点东西。' },
+  { name: '农夫麦子', tag: 'NongfuMaiZi', who: '农夫。找南瓜和西瓜，采下来做南瓜汤、西瓜冰沙当食物，体力低了就吃。喜欢平原，想在平原上用泥土和木板围一块地。' },
+  { name: '铁匠老铁', tag: 'TiejiangLaoTie', who: '铁匠。挖石头做熔炉，再挖煤矿和铁矿，在熔炉旁把铁矿和煤炼成铁锭，用铁锭在工作台做铁镐、铁斧。' },
 ]
 
 const rules = () => `这是墨洲，一个建在区块链上的方块世界（DUST 物理规则，谁也改不了）。你是里面的一个居民。
@@ -352,6 +356,48 @@ async function live(i) {
   }
   const err = (e) => (e.shortMessage || e.message || '').replace(/\s+/g, ' ').replace(/^.*reverted with the following reason: /, '').slice(0, 120)
 
+  // DUST names are ASCII only; the page maps these tags back to the Chinese names
+  async function ensureName() {
+    const [st] = await rec(T.name, [pad(me, { size: 32 })])
+    if (st !== '0x' && BigInt(st) !== 0n) return
+    const hash = await tx('setPlayerName', [entity, p.tag])
+    console.log(`${p.name} registered name ${p.tag}: ${hash}`)
+  }
+
+  // ores, saplings and other random drops need a chunk commitment revealed by a drand round
+  async function ensureCommit(c) {
+    const cc = c.map((v) => Math.floor(v / 16))
+    const keys = cc.map((v) => pad(toHex(BigInt.asUintN(256, BigInt(v))), { size: 32 }))
+    const read = async () => {
+      const [st] = await rec(T.commit, keys)
+      return st === '0x' ? { ts: 0, rnd: 0n } : { ts: Number(BigInt(st.slice(0, 66))), rnd: BigInt('0x' + st.slice(66, 130)) }
+    }
+    const blockTs = async () => Number((await pub.getBlock()).timestamp)
+    let cm = await read(), now = await blockTs()
+    if (cm.rnd && now <= cm.ts + 600) return
+    if (!(cm.ts && !cm.rnd && now <= cm.ts + 100)) {
+      if (now <= cm.ts + 600) throw new Error('这块地的随机数正被别人占着，过几分钟再挖')
+      const hash = await tx('initChunkCommit', [entity, pack(...cc)])
+      cm = await read()
+      console.log(`${p.name}: chunk ${cc.join(',')} committed ${hash}`)
+    }
+    const round = Math.ceil((cm.ts - DRAND_GENESIS) / 3)
+    const roundTs = DRAND_GENESIS + round * 3
+    const wait = roundTs * 1000 + 1500 - Date.now()
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+    let r
+    for (let k = 0; k < 10 && !r?.signature; k++) {
+      r = await (await fetch(`https://api.drand.sh/v2/beacons/evmnet/rounds/${round}`)).json().catch(() => null)
+      if (!r?.signature) await new Promise((res) => setTimeout(res, 1500))
+    }
+    if (!r?.signature) throw new Error('drand round not available')
+    const sig = r.signature.replace(/^0x/, '')
+    const drand = { signature: [BigInt('0x' + sig.slice(0, 64)), BigInt('0x' + sig.slice(64, 128))], roundNumber: BigInt(r.round) }
+    // fulfill needs a block newer than the commit time; the tx itself makes one
+    const hash = await tx('fulfillChunkCommit', [pack(...cc), drand])
+    console.log(`${p.name}: chunk ${cc.join(',')} revealed ${hash}`)
+  }
+
   async function spawn() {
     await viaFunder(() => topUp(me))
     // the chain idles at one block a minute; make a fresh block so a recent drand round fits
@@ -383,7 +429,14 @@ async function live(i) {
         const now = await typeAt(c)
         if (now !== pl.t) { seen.set(k3(c), now); continue }
         const args = pl.tool ? [entity, pack(...c), pl.tool.slot, '0x'] : [entity, pack(...c), '0x']
-        const hash = await tx('mineUntilDestroyed', args)
+        let hash
+        try {
+          hash = await tx('mineUntilDestroyed', args)
+        } catch (e) {
+          if (!/chunk commitment/i.test(err(e))) throw e
+          await ensureCommit(c)
+          hash = await tx('mineUntilDestroyed', args)
+        }
         seen.set(k3(c), BLOCKS.Air)
         return [`挖了 (${c.join(',')}) 的${zh(pl.t)}${pl.tool ? `（用${zh(pl.tool.type)}）` : ''}`, hash]
       }
@@ -403,7 +456,7 @@ async function live(i) {
   }
 
   const recent = [] // times of this resident's model calls
-  let queue = [], goal = ''
+  let queue = [], goal = '', named = false
   await new Promise((r) => setTimeout(r, i * (TICK / PERSONAS.length)))
   for (;;) {
     let pause = 1500 + Math.random() * 1000
@@ -413,6 +466,10 @@ async function live(i) {
         await spawn()
         memory.push(s ? '体力耗尽死了，重生了' : '来到墨洲')
         queue = []
+        named = false
+      } else if (!named) {
+        await ensureName().catch((e) => console.log(`${p.name}: name failed: ${err(e)}`))
+        named = true
       } else if (!queue.length) {
         // budget: on average one model call per TICK, never two within 0.4×TICK
         const now = Date.now()
