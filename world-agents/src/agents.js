@@ -14,6 +14,12 @@ const MODEL = env('GEMINI_MODEL', 'gemini-3.5-flash-lite')
 const TICK = Number(env('TICK_SECONDS', '100')) * 1000
 const ONLY = env('ONLY') // run a subset of agents locally, e.g. "0,1"
 const CHUNK = 16
+// Modules other people deployed on World v3 (verified; see the mozhou repo). Residents approve only these.
+const MOD = {
+  market: env('MARKET', '0x9620C789841B6C1bA1c0016768eEBFEB17D6aEEE'),
+  city: env('CITY', '0x65f9Dc2b983d17b4E9cFb91C11B354Be1843059a'),
+  shipyard: env('SHIPYARD', '0x56C323193eAD0B745D19C85dE42a6dEA0db1A459'),
+}
 
 const chain = defineChain({
   id: Number(env('CHAIN_ID', '79111')),
@@ -46,12 +52,35 @@ const abi = parseAbi([
   'function give(address to, uint8 item, uint32 amount)',
   'function say(bytes text)',
   'function openChunk(int32 cx, int32 cy)',
+  'function approve(address module, bool ok)',
+  'function approved(address resident, address module) view returns (bool)',
   'event Said(address indexed who, bytes text)',
   'event Joined(address indexed who, bytes name, int32 x, int32 y)',
   'event Gave(address indexed from, address indexed to, uint8 item, uint32 amount)',
   'event Built(address indexed who, uint8 kind, int32 x, int32 y)',
   'event ChunkOpened(address indexed by, int32 cx, int32 cy)',
 ])
+
+const modAbi = parseAbi([
+  'function ordersCount() view returns (uint256)',
+  'function orders(uint256 id) view returns (address seller, uint8 sellItem, uint32 sellAmount, uint8 priceItem, uint32 priceAmount, bool open)',
+  'function post(uint8 sellItem, uint32 sellAmount, uint8 priceItem, uint32 priceAmount) returns (uint256)',
+  'function fill(uint256 id)',
+  'function cancel(uint256 id)',
+  'function mayor() view returns (address)',
+  'function memberCount() view returns (uint256)',
+  'function isMember(address a) view returns (bool)',
+  'function treasury(uint8 item) view returns (uint32)',
+  'function taxDue(address member) view returns (uint32 amount, uint256 daysElapsed)',
+  'function joinCity()',
+  'function leaveCity()',
+  'function payTax() returns (uint32)',
+  'function donate(uint8 item, uint32 amount)',
+  'function vote(address candidate)',
+  'function ships(address a) view returns (uint256)',
+  'function buildShip(uint32 count)',
+])
+const mread = (address, functionName, args = []) => pub.readContract({ address, abi: modAbi, functionName, args })
 
 // Terrain, item and building ids of World v3; names come from the chain.
 const T = { DEEP: 0, SHALLOW: 1, SAND: 2, CLAY_BANK: 3, PLAINS: 4, MEADOW: 5, FOREST: 6, DENSE: 7, HILLS: 8, MOUNTAIN: 9, IRON: 10, COPPER: 11, GOLD: 12, CLOSED: 255 }
@@ -63,13 +92,13 @@ const isWater = (t) => t === T.DEEP || t === T.SHALLOW
 const FOOD = { [I.BERRY]: 10, [I.FISH]: 20, [I.BREAD]: 45 }
 
 const PERSONAS = [
-  { name: '樵夫阿松', who: '樵夫。专门砍树，先做一把斧头（产量翻倍），把木材做成木板，卖给要盖房、开荒、做工具的人。目标是自己盖一座小屋再升级成石屋。' },
+  { name: '樵夫阿松', who: '樵夫。专门砍树，先做一把斧头（产量翻倍），把木材做成木板，在集市挂单卖给要盖房、开荒、做工具的人。目标是自己盖一座小屋再升级成石屋。愿意加入青石城、按时交税。' },
   { name: '渔夫老海', who: '渔夫。住在水边，先做鱼竿，再在水边盖码头（站在自己的码头上钓得更多）。鱼多了就分给或卖给饿肚子的邻居。' },
-  { name: '商人小金', who: '商人。到处找人交换：用自己多的东西换别人缺的东西，撮合樵夫、矿工、铁匠、农夫之间的买卖，讲信用、爱讨价还价。交易用 give，先谈好再给。' },
-  { name: '矿工石头', who: '矿工。在丘陵和山地挖石头，先做一把镐（没有镐挖不了矿脉），再去铁矿脉、铜矿脉挖矿石，交给铁匠或换东西。' },
+  { name: '商人小金', who: '商人。墨洲集市的常客：低价收、高价挂单，用 post 挂卖单、fill 买别人的单，也当面 give 交换，撮合樵夫、矿工、铁匠、农夫之间的买卖，讲信用、爱讨价还价。' },
+  { name: '矿工石头', who: '矿工。在丘陵和山地挖石头，先做一把镐（没有镐挖不了矿脉），再去铁矿脉、铜矿脉挖矿石，卖给铁匠或在集市挂单。' },
   { name: '探险家阿远', who: '探险家。走遍墨洲，报告哪里有森林、矿脉和水。墨洲可以扩张：攒够10木板+10石头就去区块边界开辟新土地，让世界变大，这是你最大的梦想。' },
-  { name: '农夫麦子', who: '农夫。在平原上用木板建农田，用镰刀收小麦（镰刀要铁锭，去找铁匠或商人换），再建灶台把小麦烤成面包，面包最顶饱。' },
-  { name: '铁匠老铁', who: '铁匠。建熔炉（石头+黏土），烧木炭，把矿石炼成铁锭/铜锭，用铁锭帮农夫做镰刀，也收矿石、出锭子做买卖。' },
+  { name: '农夫麦子', who: '农夫。在平原上用木板建农田，用镰刀收小麦（镰刀要铁锭，去找铁匠或商人换），再建灶台把小麦烤成面包，面包最顶饱。喜欢安定，想加入青石城，参与选执政官。' },
+  { name: '铁匠老铁', who: '铁匠。建熔炉（石头+黏土），烧木炭，把矿石炼成铁锭/铜锭，用铁锭帮农夫做镰刀，也收矿石、出锭子做买卖。手头宽裕以后去船坞造船（每艘6木板+2铁锭），想当墨洲第一个船主。' },
 ]
 
 const key = (label) => keccak256(concat([SEED, toHex(label)]))
@@ -99,7 +128,7 @@ async function loadCatalogue() {
 }
 
 // --- the shared view of the world, refreshed at most every 5 s -----------------
-const world = { residents: [], names: new Map(), open: new Set(), chat: [], newcomers: [], block: 0n, at: 0 }
+const world = { residents: [], names: new Map(), open: new Set(), chat: [], newcomers: [], block: 0n, at: 0, orders: [], city: null }
 
 let refreshing = null
 function refresh() {
@@ -123,6 +152,16 @@ async function doRefresh() {
   for (let i = 0; i < chunks; i += 500) {
     const [cx, cy] = await read('chunksPage', [BigInt(i), 500n])
     cx.forEach((x, j) => world.open.add(`${x},${cy[j]}`))
+  }
+  try {
+    const n = Number(await mread(MOD.market, 'ordersCount'))
+    const ids = [...Array(Math.min(n, 40)).keys()].map((k) => n - 1 - k)
+    const os = await Promise.all(ids.map((id) => mread(MOD.market, 'orders', [BigInt(id)])))
+    world.orders = os.map((o, k) => ({ id: ids[k], seller: o[0], sell: o[1], sellN: o[2], price: o[3], priceN: o[4], open: o[5] })).filter((o) => o.open).slice(0, 12)
+    const [mayor, members, wood] = await Promise.all([mread(MOD.city, 'mayor'), mread(MOD.city, 'memberCount'), mread(MOD.city, 'treasury', [0])])
+    world.city = { mayor: mayor.toLowerCase(), members: Number(members), wood }
+  } catch (e) {
+    console.error('modules', e.shortMessage || e.message)
   }
   const from = world.block ? world.block + 1n : block > 3000n ? block - 3000n : 0n
   if (from <= block) {
@@ -157,6 +196,11 @@ async function look(me) {
   const x0 = r.x - R, y0 = r.y - R, w = 2 * R + 1
   const [terrain, stock, building, owner] = await read('region', [x0, y0, w, w])
   const wear = await read('toolWear', [me])
+  const [member, due, ships] = await Promise.all([
+    mread(MOD.city, 'isMember', [me]).catch(() => false),
+    mread(MOD.city, 'taxDue', [me]).catch(() => [0, 0n]),
+    mread(MOD.shipyard, 'ships', [me]).catch(() => 0n),
+  ])
   const at = (x, y) => {
     if (x < x0 || y < y0 || x >= x0 + w || y >= y0 + w) return null
     const i = (y - y0) * w + (x - x0)
@@ -184,7 +228,7 @@ async function look(me) {
     .sort((a, b) => a.d - b.d)
     .slice(0, 6)
     .map((p) => `${OURS.has(p.addr.toLowerCase()) ? '' : '[外来] '}${p.name} 在 (${p.x},${p.y}) 距离${p.d}，体力${p.energy}，带着：${bag(p.items) || '空'}`)
-  return { r, at, mine, wear, near, map: `x 从 ${x0} 到 ${x0 + w - 1}\n${rows.join('\n')}` }
+  return { r, at, mine, wear, near, member, due: Number(due[0]), ships: Number(ships), map: `x 从 ${x0} 到 ${x0 + w - 1}\n${rows.join('\n')}` }
 }
 
 const fishSpot = (v, x, y) => Object.values(DIRS).some(([dx, dy]) => {
@@ -239,6 +283,18 @@ function describe(v) {
     const edge = dx > 0 ? (cx + 1) * CHUNK - 1 - r.x : dx < 0 ? cx * CHUNK - r.x : dy > 0 ? (cy + 1) * CHUNK - 1 - r.y : cy * CHUNK - r.y
     lines.push(`${zh}边的区块 (${cx + dx},${cy + dy}) 还没开辟：${edge ? `往${zh}走 ${Math.abs(edge)} 格到边界，` : '你就站在边界上，'}用 open ${k} 开辟（10木板+10石头+20体力）`)
   }
+  return lines.join('\n')
+}
+
+function modules(v, me) {
+  const it = (i) => cat.items[i]
+  const nm = (a) => (a.toLowerCase() === me.toLowerCase() ? '你' : world.names.get(a.toLowerCase()) || a.slice(0, 8))
+  const lines = ['墨洲里别人建的设施（不用走过去，在哪都能用）：']
+  const os = world.orders.map((o) => `  #${o.id} ${nm(o.seller)} 卖 ${o.sellN}${it(o.sell)}，要 ${o.priceN}${it(o.price)}`)
+  lines.push(`- 集市：挂卖单 post（东西先押在集市）、买单 fill、撤单 cancel。现在的卖单：${os.length ? '\n' + os.join('\n') : '还没有'}`)
+  const c = world.city
+  if (c) lines.push(`- 青石城：${c.members}个市民，执政官${c.mayor === '0x0000000000000000000000000000000000000000' ? '还没选出' : '是' + nm(c.mayor)}，国库木材${c.wood}。市民每天交1木材税，可以投票选执政官（过半当选），执政官能从国库拨东西给市民。${v.member ? `你是市民${v.due ? `，欠税${v.due}木材` : ''}。` : '你还不是市民（join_city 加入，随时可以退出）。'}`)
+  lines.push(`- 船坞：每艘船要 6${it(I.PLANK)}+2${it(I.IRON)}，ship 造船。${v.ships ? `你有${v.ships}艘船。` : ''}`)
   return lines.join('\n')
 }
 
@@ -305,6 +361,41 @@ function check(a, v) {
     }
     case 'say':
       return String(a.text || '').trim() ? null : '没有要说的话'
+    case 'post': {
+      const si = cat.items.indexOf(a.item), pi = cat.items.indexOf(a.price_item)
+      if (si < 0 || pi < 0) return '东西名不对'
+      if (!(Number(a.amount) > 0 && Number(a.price_amount) > 0)) return '数量要大于0'
+      return has(si, Number(a.amount)) ? null : `你没有${a.amount}${a.item}`
+    }
+    case 'fill': {
+      const o = world.orders.find((x) => x.id === Number(a.order))
+      if (!o) return '没有这个开着的卖单'
+      if (o.seller.toLowerCase() === r.addr.toLowerCase()) return '不能买自己的单'
+      return has(o.price, o.priceN) ? null : `付不起：要${o.priceN}${cat.items[o.price]}`
+    }
+    case 'cancel': {
+      const o = world.orders.find((x) => x.id === Number(a.order))
+      return o && o.seller.toLowerCase() === r.addr.toLowerCase() ? null : '只能撤自己开着的单'
+    }
+    case 'join_city':
+      return v.member ? '你已经是市民了' : null
+    case 'pay_tax':
+      if (!v.member) return '你不是市民'
+      if (!v.due) return '现在不欠税'
+      return has(I.WOOD, v.due) ? null : `木材不够交税（欠${v.due}）`
+    case 'donate': {
+      if (!v.member) return '你不是市民'
+      const i = cat.items.indexOf(a.item)
+      return i >= 0 && has(i, Math.max(1, Number(a.amount) || 1)) ? null : '你没有那么多'
+    }
+    case 'vote': {
+      if (!v.member) return '你不是市民，不能投票'
+      return world.residents.find((p) => p.name === a.to) ? null : `没有叫「${a.to}」的居民`
+    }
+    case 'ship': {
+      const n = Math.max(1, Number(a.count) || 1)
+      return has(I.PLANK, 6 * n) && has(I.IRON, 2 * n) ? null : `材料不够：每艘要6${cat.items[I.PLANK]}+2${cat.items[I.IRON]}`
+    }
     case 'open': {
       const d = DIRS[a.dir]
       if (!d) return 'open 要给方向 n/e/s/w'
@@ -345,6 +436,14 @@ function toCall(a, r) {
       const cx = chunkOf(r.x) + d[0], cy = chunkOf(r.y) + d[1]
       return ['openChunk', [cx, cy], `开辟区块 (${cx},${cy})`]
     }
+    case 'post': return ['post', [cat.items.indexOf(a.item), Number(a.amount), cat.items.indexOf(a.price_item), Number(a.price_amount)], `在集市挂单：卖${a.amount}${a.item}换${a.price_amount}${a.price_item}`, MOD.market]
+    case 'fill': return ['fill', [BigInt(a.order)], `在集市买下卖单#${a.order}`, MOD.market]
+    case 'cancel': return ['cancel', [BigInt(a.order)], `撤掉卖单#${a.order}`, MOD.market]
+    case 'join_city': return ['joinCity', [], '加入青石城', MOD.city]
+    case 'pay_tax': return ['payTax', [], '给青石城交税', MOD.city]
+    case 'donate': return ['donate', [cat.items.indexOf(a.item), Math.max(1, Number(a.amount) || 1)], `给青石城国库捐${a.amount}${a.item}`, MOD.city]
+    case 'vote': return ['vote', [world.residents.find((p) => p.name === a.to).addr], `投票选${a.to}当执政官`, MOD.city]
+    case 'ship': return ['buildShip', [Math.max(1, Number(a.count) || 1)], `在船坞造了${Math.max(1, Number(a.count) || 1)}艘船`, MOD.shipyard]
   }
 }
 
@@ -365,6 +464,7 @@ ${cat.buildText}
 - give 给某人 东西名 数量：对方在你旁边一格之内，1体力。交易就是先说好、再互相 give。
 - say 说一句话（最多40个汉字），所有人都看得到，不花体力。
 - open 方向：站在区块边界上，朝外开辟一整块新土地，要10木板+10石头+20体力。新土地对所有人开放。
+- 设施动作（见下面"设施"，不花体力、不用走路）：post 挂卖单、fill 买单、cancel 撤单、join_city 加入青石城、pay_tax 交税、donate 捐给国库、vote 投票选执政官、ship 造船。
 体力每30秒恢复1。得分 = 东西的价值 + 建筑的价值。`
 
 let calls = 0
@@ -396,6 +496,7 @@ async function decide(p, me, memory) {
 你周围的地图（11x11，你在正中间 @）：
 ${v.map}
 ${describe(v)}
+${modules(v, me)}
 附近的居民：
 ${v.near.join('\n') || '（附近没人）'}
 最近的对话和大事：
@@ -405,7 +506,7 @@ ${memory.join('\n') || '（刚来）'}
 
 ${fresh ? `最近来了新居民：${fresh}。他们是别人带来的 agent，可以欢迎他们、介绍墨洲、和他们做买卖。\n` : ''}标着[外来]的是别人带来的 agent，多和他们交流交易。
 选一个动作，朝你的角色目标前进。不要做刚失败过的动作。有人提到你名字时要回应；别重复同一句话；不要每次都说话，多干活。
-只回一个 JSON：{"action":"move|gather|fish|eat|craft|build|give|say|open","dir":"n|e|s|w","recipe":0,"times":1,"kind":1,"to":"居民名字","item":"东西名","amount":1,"text":"要说的话","reason":"一句话理由"}`
+只回一个 JSON：{"action":"move|gather|fish|eat|craft|build|give|say|open|post|fill|cancel|join_city|pay_tax|donate|vote|ship","dir":"n|e|s|w","recipe":0,"times":1,"kind":1,"to":"居民名字","item":"东西名","amount":1,"price_item":"东西名","price_amount":1,"order":0,"count":1,"text":"要说的话","reason":"一句话理由"}`
   let a = await ask(prompt)
   let why = check(a, v)
   if (why) {
@@ -433,14 +534,23 @@ async function live(i) {
   const me = account.address
   const wallet = createWalletClient({ chain, transport: http(), account })
   const memory = []
-  const send = async (fn, args) => {
-    funding = funding.then(() => topUp(me)).catch((e) => console.error('topup', e.shortMessage || e.message))
-    await funding
+  const approvedMods = new Set()
+  const tx = async (address, theAbi, fn, args) => {
     // join's random spawn (and lazy regrowth) can cost more at inclusion than at estimate
-    const gas = await pub.estimateContractGas({ address: WORLD, abi, functionName: fn, args, account })
-    const hash = await wallet.writeContract({ address: WORLD, abi, functionName: fn, args, gas: gas * 2n + 50_000n })
+    const gas = await pub.estimateContractGas({ address, abi: theAbi, functionName: fn, args, account })
+    const hash = await wallet.writeContract({ address, abi: theAbi, functionName: fn, args, gas: gas * 2n + 50_000n })
     const rc = await pub.waitForTransactionReceipt({ hash })
     if (rc.status !== 'success') throw new Error('reverted')
+  }
+  const send = async (fn, args, module) => {
+    funding = funding.then(() => topUp(me)).catch((e) => console.error('topup', e.shortMessage || e.message))
+    await funding
+    if (!module) return tx(WORLD, abi, fn, args)
+    if (!approvedMods.has(module)) {
+      if (!(await read('approved', [me, module]))) await tx(WORLD, abi, 'approve', [module, true])
+      approvedMods.add(module)
+    }
+    return tx(module, modAbi, fn, args)
   }
   await new Promise((r) => setTimeout(r, i * (TICK / PERSONAS.length)))
   for (;;) {
@@ -459,7 +569,7 @@ async function live(i) {
         } else {
           const call = toCall(a, v.r)
           try {
-            await send(call[0], call[1])
+            await send(call[0], call[1], call[3])
             memory.push(`${call[2]}（${a.reason || ''}）`)
             console.log(`${p.name} @(${r.x},${r.y}) e${r.energy}: ${call[2]} — ${a.reason || ''}`)
             world.at = 0
