@@ -3,7 +3,8 @@
 // A resident reads its position, energy and inventory from chain, looks at the blocks around
 // it (deterministic terrain + on-chain checks) and asks the model (cluster LiteLLM → MiniMax)
 // for a short plan. It then does one step every ~2 s, pre-checking each with
-// eth_estimateGas, and asks again when the plan is done or a step fails (about one call per TICK).
+// eth_estimateGas. Failed steps are skipped; the next plan is asked for in the background
+// before the current one runs out, and meanwhile the resident repeats what last worked.
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, concat, toHex, stringToHex, pad, parseAbi, parseEther, encodeAbiParameters, formatEther } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { readFileSync } from 'node:fs'
@@ -183,6 +184,17 @@ function surroundings(pos, radius = 12) {
 
 // --- the model -----------------------------------------------------------------------
 let calls = 0
+// all residents together: at most LLM_PER_MIN model calls a minute
+const LLM_PER_MIN = Number(env('LLM_PER_MIN', '30'))
+const llmTimes = []
+async function llmSlot() {
+  for (;;) {
+    const now = Date.now()
+    while (llmTimes.length && llmTimes[0] < now - 60_000) llmTimes.shift()
+    if (llmTimes.length < LLM_PER_MIN) { llmTimes.push(now); return }
+    await new Promise((r) => setTimeout(r, llmTimes[0] + 60_050 - now))
+  }
+}
 async function ask(prompt) {
   const res = await fetch(LLM_URL, {
     method: 'POST',
@@ -455,9 +467,38 @@ async function live(i) {
     return [a]
   }
 
-  const recent = [] // times of this resident's model calls
-  let queue = [], goal = '', named = false
-  await new Promise((r) => setTimeout(r, i * (TICK / PERSONAS.length)))
+  let queue = [], goal = '', named = false, thinking = null, lastOk = null, lastDir = 'e', fails = 0
+  // ask for the next plan in the background, while the current one (or filler) keeps the resident busy
+  const think = (s) => {
+    if (thinking) return
+    thinking = (async () => {
+      await llmSlot()
+      const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
+      const can = craftable(s, stations)
+      const ans = await ask(`${rules()}
+
+你是墨洲居民「${p.name}」。${p.who}
+
+你在 (${s.pos.join(',')})，体力 ${pct}%。
+背包：${bag(s.inv) || '空的'}
+${describe(s, stations)}
+现在能做的配方：${can.length ? can.slice(0, 15).map((r) => `\n  配方${r.i}：${r.text}`).join('') : '没有（材料不够）'}
+你最近做的事：
+${memory.join('\n') || '（刚来）'}
+
+定一个接下来的计划：10到20步具体动作，按顺序执行，每步之间会看一下周围再做；做不成的那一步会跳过，接着做下一步。比如先往东走5格，再挖3次橡木，再做木板，再往北走8格找石头。不要重复刚失败的动作。
+只回一个 JSON：{"goal":"这个计划要干成什么（一句话）","plan":[{"action":"move|mine|build|craft|eat","dir":"n|e|s|w|ne|nw|se|sw","steps":3,"block":"方块名","times":1,"item":"东西名","recipe":0}]}`)
+      const steps = (Array.isArray(ans.plan) ? ans.plan : []).slice(0, 20).flatMap(expand)
+      goal = String(ans.goal || '').slice(0, 60)
+      queue.push(...steps)
+      console.log(`${p.name} @(${s.pos.join(',')}) ${pct}% plans: ${goal} [${steps.length} steps]`)
+      if (!steps.length) memory.push('没想好要做什么')
+    })().catch((e) => console.log(`${p.name}: plan failed: ${err(e)}`)).finally(() => { thinking = null })
+  }
+  // while the model thinks: repeat what just worked, or keep walking
+  const filler = () => (lastOk?.action === 'mine' ? { ...lastOk, times: 1 } : { action: 'move', dir: lastDir, steps: 4 })
+
+  await new Promise((r) => setTimeout(r, i * 1500))
   for (;;) {
     let pause = 1500 + Math.random() * 1000
     try {
@@ -470,63 +511,47 @@ async function live(i) {
       } else if (!named) {
         await ensureName().catch((e) => console.log(`${p.name}: name failed: ${err(e)}`))
         named = true
-      } else if (!queue.length) {
-        // budget: on average one model call per TICK, never two within 0.4×TICK
-        const now = Date.now()
-        while (recent.length && recent[0] < now - 4 * TICK) recent.shift()
-        if (recent.length >= 4 || (recent.length && now - recent.at(-1) < 0.4 * TICK)) {
-          pause = Math.max(5000, Math.min(recent.at(-1) + 0.4 * TICK, recent[0] + 4 * TICK) - now)
-        } else {
-          recent.push(now)
-          const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
-          const can = craftable(s, stations)
-          const ans = await ask(`${rules()}
-
-你是墨洲居民「${p.name}」。${p.who}
-
-你在 (${s.pos.join(',')})，体力 ${pct}%。
-背包：${bag(s.inv) || '空的'}
-${describe(s, stations)}
-现在能做的配方：${can.length ? can.slice(0, 15).map((r) => `\n  配方${r.i}：${r.text}`).join('') : '没有（材料不够）'}
-你最近做的事：
-${memory.join('\n') || '（刚来）'}
-
-定一个接下来的小计划：3到8步具体动作，按顺序执行，每步之间会看一下周围再做。比如先往东走5格，再挖3次橡木，再做木板。不要重复刚失败的动作。
-只回一个 JSON：{"goal":"这个计划要干成什么（一句话）","plan":[{"action":"move|mine|build|craft|eat","dir":"n|e|s|w|ne|nw|se|sw","steps":3,"block":"方块名","times":1,"item":"东西名","recipe":0}]}`)
-          goal = String(ans.goal || '').slice(0, 60)
-          queue = (Array.isArray(ans.plan) ? ans.plan : []).slice(0, 8).flatMap(expand)
-          console.log(`${p.name} @(${s.pos.join(',')}) ${pct}% plans: ${goal} [${queue.length} steps]`)
-          if (!queue.length) { memory.push('没想好要做什么'); console.log(`${p.name}: empty plan ${JSON.stringify(ans).slice(0, 200)}`) }
-        }
       } else {
-        let a = queue.shift()
+        if (queue.length <= 3) think(s)
         const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
+        let a = queue.shift()
+        const isFiller = !a
+        if (!a && pct >= 15) a = filler()
         const food = s.inv.find((x) => FOOD.has(x.type))
         const soupable = s.inv.find((x) => FOOD_SRC.has(x.type))
         // energy guard: eat (or cook) before it gets dangerous; don't spend the last energy on bare-hand mining
-        if (pct < 25 && food && a.action !== 'eat') { queue.unshift(a); a = { action: 'eat', item: zh(food.type) } }
-        else if (pct < 25 && soupable && a.action !== 'craft') { queue.unshift(a); a = { action: 'craft', recipe: RECIPES.findIndex((r) => r.inputs.length === 1 && ID[r.inputs[0][0]] === soupable.type && r.inputs[0][1] <= soupable.amount) } }
-        else if (pct < 12 && a.action === 'mine' && !FOOD_SRC.has(byZh(a.block)) && !s.inv.some((x) => PICKS.has(x.type) || AXES.has(x.type))) {
+        if (a && pct < 25 && food && a.action !== 'eat') { if (!isFiller) queue.unshift(a); a = { action: 'eat', item: zh(food.type) } }
+        else if (a && pct < 25 && soupable && a.action !== 'craft') { if (!isFiller) queue.unshift(a); a = { action: 'craft', recipe: RECIPES.findIndex((r) => r.inputs.length === 1 && ID[r.inputs[0][0]] === soupable.type && r.inputs[0][1] <= soupable.amount) } }
+        else if (a && pct < 12 && a.action === 'mine' && !FOOD_SRC.has(byZh(a.block)) && !s.inv.some((x) => PICKS.has(x.type) || AXES.has(x.type))) {
           memory.push(`体力只剩 ${pct}%，不敢再徒手挖${a.block}，先找吃的`)
-          queue = []
-          continue
+          a = null
         }
-        try {
-          const [what, hash] = await step(a, s)
-          memory.push(what)
-          console.log(`${p.name} @(${s.pos.join(',')}): ${what} ${hash}`)
-          if (!queue.length) memory.push(`计划「${goal}」做完了`)
-        } catch (e) {
-          memory.push(`计划「${goal}」做到一半失败：${err(e)}`)
-          console.log(`${p.name}: ${a.action} failed: ${err(e)}`)
-          queue = []
+        if (!a) {
+          pause = 3000
+        } else {
+          try {
+            const [what, hash] = await step(a, s)
+            memory.push(what)
+            console.log(`${p.name} @(${s.pos.join(',')})${isFiller ? ' [等计划时]' : ''}: ${what} ${hash}`)
+            if (a.action === 'mine' || a.action === 'move') lastOk = a
+            if (a.action === 'move') lastDir = String(a.dir || lastDir).toLowerCase()
+            fails = 0
+            if (!isFiller && !queue.length) memory.push(`计划「${goal}」做完了`)
+          } catch (e) {
+            memory.push(`${a.action} 没做成：${err(e)}`)
+            console.log(`${p.name}: ${a.action}${isFiller ? ' [等计划时]' : ''} failed: ${err(e)}`)
+            if (isFiller || a === lastOk) lastOk = null
+            if (a.action === 'move') lastDir = Object.keys(DIRS)[Math.floor(Math.random() * 8)]
+            if (++fails >= 3) { queue = []; fails = 0; memory.push('连着失败几次，换个计划') }
+            pause = 500
+          }
         }
         memory.splice(0, Math.max(0, memory.length - 12))
       }
     } catch (e) {
       console.error(`${p.name}: ${(e.shortMessage || e.message || '').slice(0, 200)}`)
       queue = []
-      pause = 30000
+      pause = 15000
     }
     await new Promise((r) => setTimeout(r, pause))
   }
