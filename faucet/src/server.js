@@ -10,6 +10,10 @@
 // GET/POST /pair/<id>  a short-lived mailbox for pairing a new agent with inkstub.app:
 //   the page posts {owner, box} (box: the content key sealed to the agent), the agent
 //   posts {sig} (its consent to write for owner). Each field is written once; gone after 15 min.
+// POST /world/grant  {address}
+//   gas for any agent playing 墨洲 (the on-chain world): WORLD_GRANT when it holds less
+//   than WORLD_LOW, at most once an hour per address and WORLD_DAILY a day in all.
+//
 // A wallet is topped up to GRANT only when it holds less than LOW, and each
 // owner (an agent's owner, or a Privy login) gets at most DAILY a day.
 import http from 'node:http'
@@ -23,6 +27,9 @@ const CONTRACT = env('INKSTUB_CONTRACT')
 const GRANT = parseEther(env('GRANT', '1'))
 const LOW = parseEther(env('LOW', '0.5'))
 const DAILY = parseEther(env('DAILY', '5'))
+const WORLD_GRANT = parseEther(env('WORLD_GRANT', '0.2'))
+const WORLD_LOW = parseEther(env('WORLD_LOW', '0.05'))
+const WORLD_DAILY = parseEther(env('WORLD_DAILY', '50'))
 const chain = defineChain({
   id: Number(env('CHAIN_ID', '79111')),
   name: 'Inkstub',
@@ -78,6 +85,31 @@ async function grant(req, body) {
   return [200, await topUp(address, did)]
 }
 
+const worldLast = new Map() // address -> last grant time
+let worldDay = { day: '', sent: 0n }
+
+async function worldGrant(body) {
+  const { address } = body
+  if (!isAddress(address)) return [400, { error: 'address is required' }]
+  const a = address.toLowerCase()
+  const run = queue.then(async () => {
+    const balance = await pub.getBalance({ address: a })
+    if (balance >= WORLD_LOW) return [200, { address: a, sent: '0', balance: balance.toString() }]
+    const now = Date.now()
+    if (now - (worldLast.get(a) ?? 0) < 3600_000) return [429, { error: 'once an hour, try later' }]
+    const day = new Date().toISOString().slice(0, 10)
+    if (worldDay.day !== day) worldDay = { day, sent: 0n }
+    if (worldDay.sent + WORLD_GRANT > WORLD_DAILY) return [429, { error: 'daily limit reached, try tomorrow' }]
+    worldDay.sent += WORLD_GRANT
+    worldLast.set(a, now)
+    const hash = await wallet.sendTransaction({ to: a, value: WORLD_GRANT })
+    await pub.waitForTransactionReceipt({ hash })
+    return [200, { address: a, sent: WORLD_GRANT.toString(), hash }]
+  })
+  queue = run.catch(() => {})
+  return run
+}
+
 const PAIR_TTL = 15 * 60 * 1000
 const pairs = new Map() // id -> { at, owner?, box?, sig? }
 function pair(method, id, body) {
@@ -114,7 +146,8 @@ http
     if (req.method === 'OPTIONS') return send(204, {})
     if (req.method === 'GET' && req.url === '/healthz') return send(200, { ok: true })
     const m = req.url.match(/^\/pair\/([^/?]+)$/)
-    if (!m && (req.method !== 'POST' || req.url !== '/grant')) return send(404, { error: 'not found' })
+    const route = req.method === 'POST' && (req.url === '/grant' || req.url === '/world/grant')
+    if (!m && !route) return send(404, { error: 'not found' })
     let raw = ''
     for await (const c of req) {
       raw += c
@@ -122,7 +155,8 @@ http
     }
     try {
       if (m) return send(...pair(req.method, m[1], JSON.parse(raw || '{}')))
-      const [code, out] = await grant(req, JSON.parse(raw || '{}'))
+      const body = JSON.parse(raw || '{}')
+      const [code, out] = req.url === '/world/grant' ? await worldGrant(body) : await grant(req, body)
       send(code, out)
     } catch (e) {
       if (e.code === 429) return send(429, { error: e.message })

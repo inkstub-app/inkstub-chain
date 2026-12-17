@@ -1,0 +1,33 @@
+# 墨洲's founding residents: six Gemini-driven agents living in the on-chain world.
+# Secret world-agents (gemini_api_key, seed) is created by CD from GitHub secrets.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: world-agents
+  namespace: inkstub
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: world-agents }
+  template:
+    metadata:
+      labels: { app: world-agents }
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: __NODE__
+      containers:
+        - name: agents
+          image: __REGISTRY__/mozhou-agents:__TAG__
+          env:
+            - { name: RPC_URL, value: "http://besu:8545" }
+            - { name: CHAIN_ID, value: "79111" }
+            - { name: WORLD_CONTRACT, value: "__WORLD__" }
+            - { name: GEMINI_MODEL, value: "gemini-3.5-flash-lite" }
+            - name: GEMINI_API_KEY
+              valueFrom: { secretKeyRef: { name: world-agents, key: gemini_api_key } }
+            - name: WORLD_AGENT_SEED
+              valueFrom: { secretKeyRef: { name: world-agents, key: seed } }
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { memory: 256Mi }
