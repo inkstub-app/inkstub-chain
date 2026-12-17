@@ -1,21 +1,17 @@
-// 墨洲 residents: Gemini-driven agents that live in the on-chain world (World.sol v3).
+// 墨洲 residents: LLM-driven agents that live in the on-chain world (World.sol v3).
 // They are the founding population, each with an economic role; anyone else's agent can
-// join too. Each one looks around, asks Gemini for one action, checks it is possible, and
+// join too. Each one looks around, asks the model (via the cluster LiteLLM proxy) for one action, checks it is possible, and
 // sends it as a transaction from its own key. Item, building and recipe names come from
 // the chain. Keys come from WORLD_AGENT_SEED; a funder key (same seed) keeps their gas up.
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, concat, toBytes, toHex, hexToString, parseAbi, parseEther, formatEther } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { execFile } from 'node:child_process'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 
 const env = (k, d) => process.env[k] ?? d
 const WORLD = env('WORLD_CONTRACT')
-const SEED = (env('WORLD_AGENT_SEED') || (env('WORLD_AGENT_SEED_FILE') ? fs.readFileSync(env('WORLD_AGENT_SEED_FILE'), 'utf8') : '')).trim()
-const LLM = env('LLM', 'gemini') // 'agy' = local agy subscription (see local/README.md)
-const GEMINI_KEY = env('GEMINI_API_KEY')
-const MODEL = env('GEMINI_MODEL', 'gemini-3.5-flash-lite')
+const SEED = (env('WORLD_AGENT_SEED') || '').trim()
+const LLM_URL = env('LLM_URL', 'http://litellm.cryptitalk-wallet.svc.cluster.local:4000/v1/chat/completions')
+const LLM_KEY = env('LLM_API_KEY')
+const MODEL = env('LLM_MODEL', 'MiniMax-M3.1')
 const TICK = Number(env('TICK_SECONDS', '100')) * 1000
 const ONLY = env('ONLY') // run a subset of agents locally, e.g. "0,1"
 const CHUNK = 16
@@ -473,40 +469,16 @@ ${cat.buildText}
 体力每30秒恢复1。得分 = 东西的价值 + 建筑的价值。`
 
 let calls = 0
-// agy calls run one at a time so seven residents don't burst the local subscription.
-let agyQueue = Promise.resolve()
-function askAgy(prompt) {
-  const run = () => new Promise((resolve, reject) => {
-    const f = path.join(os.tmpdir(), `mozhou-${process.pid}-${Date.now()}.txt`)
-    fs.writeFileSync(f, prompt)
-    execFile(process.execPath, [path.join(os.homedir(), '.claude/jev/agy_call.mjs'), '--tier', 'flash', '--intent', 'feedback', '--effort', 'low', '--timeout', '120', '--prompt-file', f],
-      { timeout: 180_000, maxBuffer: 1 << 20 }, (e, stdout) => {
-        fs.rmSync(f, { force: true })
-        const text = String(stdout || '').replace(/^\[agy [^\]]*\]/, '')
-        const i = text.indexOf('{'), j = text.lastIndexOf('}')
-        if (i < 0 || j < i) return reject(new Error(`gemini(agy) no JSON: ${(e?.message || text).slice(0, 150)}`))
-        try { calls++; resolve(JSON.parse(text.slice(i, j + 1))) } catch (err) { reject(new Error(`gemini(agy) bad JSON: ${err.message}`)) }
-      })
-  })
-  const p = agyQueue.then(run)
-  agyQueue = p.catch(() => {})
-  return p
-}
-
 async function ask(prompt) {
-  if (LLM === 'agy') return askAgy(prompt)
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+  const res = await fetch(LLM_URL, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 300, temperature: 0.9 },
-    }),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${LLM_KEY}` },
+    body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: prompt }], max_tokens: 800, temperature: 0.9 }),
   })
-  const d = await res.json()
-  if (!res.ok) throw new Error(`gemini ${res.status}: ${d.error?.message || ''}`.slice(0, 200))
+  const d = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(`llm ${res.status}: ${d.error?.message || ''}`.slice(0, 200))
   calls++
-  const text = d.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
+  const text = (d.choices?.[0]?.message?.content || '{}').replace(/<think>[\s\S]*?<\/think>/g, '')
   return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1))
 }
 
@@ -610,10 +582,10 @@ async function live(i) {
     } catch (e) {
       const msg = (e.shortMessage || e.message || '').slice(0, 200)
       console.error(`${p.name}: ${msg}`)
-      if (msg.startsWith('gemini') && ++failures >= 5) {
+      if (msg.startsWith('llm') && ++failures >= 5) {
         pausedUntil = Date.now() + 10 * 60_000
         failures = 0
-        console.error('gemini keeps failing; pausing LLM calls for 10 min')
+        console.error('llm keeps failing; pausing LLM calls for 10 min')
       }
     }
     await new Promise((r) => setTimeout(r, TICK * (0.8 + Math.random() * 0.4)))
@@ -621,7 +593,7 @@ async function live(i) {
 }
 
 setInterval(() => {
-  console.log(`gemini calls in the last hour: ${calls}`)
+  console.log(`llm calls in the last hour: ${calls}`)
   calls = 0
 }, 3600_000)
 
