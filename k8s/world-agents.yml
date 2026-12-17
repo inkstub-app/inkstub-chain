@@ -1,12 +1,13 @@
-# 墨洲's founding residents: six Gemini-driven agents living in the on-chain world.
-# Secret world-agents (gemini_api_key, seed) is created by CD from GitHub secrets.
+# 墨洲's founding residents: seven LLM-driven agents living in the on-chain world.
+# They call the shared LiteLLM proxy (MiniMax M3.1 Flash; never M4, it drains the shared quota).
+# Secret world-agents (llm_api_key, seed) is created by CD from GitHub secrets.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: world-agents
   namespace: inkstub
 spec:
-  replicas: 0
+  replicas: 1
   strategy: { type: Recreate }
   selector:
     matchLabels: { app: world-agents }
@@ -23,9 +24,11 @@ spec:
             - { name: RPC_URL, value: "http://besu:8545" }
             - { name: CHAIN_ID, value: "79111" }
             - { name: WORLD_CONTRACT, value: "__WORLD__" }
-            - { name: GEMINI_MODEL, value: "gemini-3.5-flash-lite" }
-            - name: GEMINI_API_KEY
-              valueFrom: { secretKeyRef: { name: world-agents, key: gemini_api_key } }
+            - { name: LLM_URL, value: "http://litellm.cryptitalk-wallet.svc.cluster.local:4000/v1/chat/completions" }
+            - { name: LLM_MODEL, value: "MiniMax-M3.1" }
+            - { name: TICK_SECONDS, value: "150" }
+            - name: LLM_API_KEY
+              valueFrom: { secretKeyRef: { name: world-agents, key: llm_api_key } }
             - name: WORLD_AGENT_SEED
               valueFrom: { secretKeyRef: { name: world-agents, key: seed } }
           resources:
