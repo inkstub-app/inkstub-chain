@@ -8,6 +8,8 @@
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, concat, toHex, stringToHex, pad, parseAbi, parseEther, encodeAbiParameters, formatEther } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { readFileSync } from 'node:fs'
+import nodeHttp from 'node:http'
+import nodeHttps from 'node:https'
 import { generateRegion, BLOCKS } from './terrain.mjs'
 
 const env = (k, d) => process.env[k] ?? d
@@ -165,6 +167,82 @@ const exposed = (c) => [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1],
 const dist2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
 
 // blocks around: nearest of each kind, within a horizontal radius
+// BFS over standing spots (step up 1, drop up to 3), 8 directions; returns one moveDirections path (≤50 dirs)
+// to the first spot where goal() holds, or, if none is reachable, to the reachable spot with the smallest score()
+const standable = (x, y, z) => solid(local([x, y - 1, z])) && local([x, y - 1, z]) !== BLOCKS.Water && !solid(local([x, y, z])) && !solid(local([x, y + 1, z]))
+function route(pos, goal, score, maxR = 48) {
+  const start = pos.join(',')
+  const prev = new Map([[start, null]])
+  const q = [pos]
+  let best = null, bestScore = Infinity
+  for (let h = 0; h < q.length && q.length < 40000; h++) {
+    const [x, y, z] = q[h]
+    const k = k3(q[h])
+    if (h > 0 && goal(q[h])) { best = q[h]; bestScore = -1; break }
+    const sc = score(q[h])
+    if (sc < bestScore) { bestScore = sc; best = q[h] }
+    for (const [dx, dz] of Object.values(DIRS)) {
+      const nx = x + dx, nz = z + dz
+      if (Math.abs(nx - pos[0]) > maxR || Math.abs(nz - pos[2]) > maxR) continue
+      for (const ny of [y, y + 1, y - 1, y - 2, y - 3]) {
+        if (ny === y + 1 && solid(local([x, y + 2, z]))) continue
+        if (ny < y && (solid(local([nx, y, nz])) || solid(local([nx, y + 1, nz])))) continue
+        if (!standable(nx, ny, nz)) continue
+        const nk = `${nx},${ny},${nz}`
+        if (!prev.has(nk)) { prev.set(nk, [k, dx, dz, ny - y]); q.push([nx, ny, nz]) }
+        break
+      }
+    }
+  }
+  if (!best || best.join(',') === start) return { moves: [], to: pos, reached: false }
+  const legs = []
+  for (let k = best.join(','); prev.get(k); k = prev.get(k)[0]) legs.push(prev.get(k))
+  legs.reverse()
+  const moves = []
+  let to = [...pos]
+  for (const [, dx, dz, dy] of legs) {
+    const leg = []
+    if (dy === 1) leg.push(DIR['0,1,0'])
+    leg.push(DIR[`${dx},0,${dz}`])
+    for (let d = 0; d < -dy; d++) leg.push(DIR['0,-1,0'])
+    if (moves.length + leg.length > 50) break
+    moves.push(...leg)
+    to = [to[0] + dx, to[1] + dy, to[2] + dz]
+  }
+  return { moves, to, reached: bestScore === -1 && to.join(',') === best.join(',') }
+}
+// exposed blocks of a type, nearest first (horizontal radius r)
+function findAll(t, pos, r = 48, n = 6) {
+  const out = []
+  for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) for (let dy = -6; dy <= 10; dy++) {
+    const c = [pos[0] + dx, pos[1] + dy, pos[2] + dz]
+    if (local(c) === t && exposed(c)) out.push({ c, d: dx * dx + dz * dz + dy * dy })
+  }
+  return out.sort((a, b) => a.d - b.d).slice(0, n)
+}
+const headOf = (n) => [n[0], n[1] + 1, n[2]]
+// walled in: the block to dig next on the way to (gx, gz) — head level first, then feet, or the ceiling to climb
+function digWay(s, gx, gz) {
+  const dx = Math.sign(gx - s.pos[0]), dz = Math.sign(gz - s.pos[2])
+  const opts = dx || dz ? [[dx, dz], [dx, 0], [0, dz]].filter(([a, b]) => a || b) : []
+  for (const [ax, az] of opts)
+    for (const c of [[s.pos[0] + ax, s.pos[1] + 1, s.pos[2] + az], [s.pos[0] + ax, s.pos[1], s.pos[2] + az], [s.pos[0], s.pos[1] + 2, s.pos[2]]]) {
+      const t = local(c)
+      if (solid(t) && t !== BLOCKS.Water && t !== BLOCKS.Bedrock) {
+        const tool = s.inv.find((i) => (LOGS.has(t) || LEAVES.has(t) ? AXES : PICKS).has(i.type))
+        return { cands: [c], tool, t }
+      }
+    }
+  return null
+}
+// walk (one tx) to within mining reach of the nearest reachable block of type t
+function routeToBlock(pos, t) {
+  const cs = findAll(t, pos)
+  if (!cs.length) return null
+  const r = route(pos, (n) => cs.some(({ c }) => dist2(headOf(n), c) <= 16), (n) => Math.min(...cs.map(({ c }) => dist2(headOf(n), c))))
+  return r.moves.length ? r : null
+}
+
 function surroundings(pos, radius = 12) {
   const best = new Map()
   const head = [pos[0], pos[1] + 1, pos[2]]
@@ -197,14 +275,22 @@ async function llmSlot() {
 }
 async function ask(prompt) {
   const t0 = Date.now()
-  const res = await fetch(LLM_URL, {
-    method: 'POST',
-    signal: AbortSignal.timeout(Number(env('LLM_TIMEOUT_SECONDS', '600')) * 1000),
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${LLM_KEY}` },
-    body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: prompt }], max_tokens: Number(env('LLM_MAX_TOKENS', '32000')), temperature: 0.9 }),
+  // node:http, not fetch: fetch gives up after 300 s without response headers, and M3.1 can think longer
+  const body = JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: prompt }], max_tokens: Number(env('LLM_MAX_TOKENS', '32000')), temperature: 0.9 })
+  const u = new URL(LLM_URL)
+  const [status, d] = await new Promise((resolve, reject) => {
+    const req = (u.protocol === 'https:' ? nodeHttps : nodeHttp).request(u, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), authorization: `Bearer ${LLM_KEY}` } }, (res) => {
+      let buf = ''
+      res.setEncoding('utf8')
+      res.on('data', (c) => { buf += c })
+      res.on('end', () => { try { resolve([res.statusCode, JSON.parse(buf)]) } catch { resolve([res.statusCode, {}]) } })
+      res.on('error', reject)
+    })
+    req.setTimeout(Number(env('LLM_TIMEOUT_SECONDS', '600')) * 1000, () => req.destroy(new Error('llm timeout')))
+    req.on('error', reject)
+    req.end(body)
   })
-  const d = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error(`llm ${res.status}: ${d.error?.message || ''}`.slice(0, 200))
+  if (status !== 200) throw new Error(`llm ${status}: ${d.error?.message || ''}`.slice(0, 200))
   calls++
   const raw = d.choices?.[0]?.message?.content || ''
   const text = raw.replace(/<think>[\s\S]*?(<\/think>|$)/g, '')
@@ -307,9 +393,29 @@ function plan(a, s, entity) {
     case 'move': {
       const dir = String(a.dir || '').toLowerCase()
       if (!DIRS[dir]) return '方向不对'
-      const p = path(s.pos, dir, Math.max(1, Math.min(16, Number(a.steps) || 3)))
-      if (!p.moves.length) return `${DIRS[dir][2]}边走不过去`
+      const n = Math.max(1, Math.min(24, Number(a.steps) || 3))
+      const goalP = [s.pos[0] + DIRS[dir][0] * n, s.pos[2] + DIRS[dir][1] * n]
+      const d2 = (q) => (q[0] - goalP[0]) ** 2 + (q[2] - goalP[1]) ** 2
+      const p = route(s.pos, (q) => d2(q) <= 2, d2, n + 8)
+      if (!p.moves.length) return digWay(s, goalP[0], goalP[1]) || `${DIRS[dir][2]}边走不过去`
       return ['moveDirections', [entity, p.moves], `往${DIRS[dir][2]}走到 (${p.to.join(',')})`]
+    }
+    case 'goto': {
+      if (a.x !== undefined && a.z !== undefined) {
+        const gx = Number(a.x), gz = Number(a.z)
+        const d2 = (q) => (q[0] - gx) ** 2 + (q[2] - gz) ** 2
+        const p = route(s.pos, (q) => d2(q) <= 4, d2)
+        if (!p.moves.length) return digWay(s, gx, gz) || `去不了 (${gx},${gz})`
+        return ['moveDirections', [entity, p.moves], `朝 (${gx},${gz}) 走到 (${p.to.join(',')})`]
+      }
+      const t = a.t ?? byZh(a.block)
+      if (t === undefined) return `不认识「${a.block}」`
+      const p = routeToBlock(s.pos, t)
+      if (!p) {
+        const c = findAll(t, s.pos, 48, 1)[0]?.c
+        return (c && digWay(s, c[0], c[2])) || `48格内找不到${zh(t)}`
+      }
+      return ['moveDirections', [entity, p.moves], `去找${zh(t)}，走到 (${p.to.join(',')})`]
     }
     case 'dig': { // filler: clear the block in front so a stuck resident can walk on
       const t = local(a.c)
@@ -480,7 +586,7 @@ async function live(i) {
     return [a]
   }
 
-  let queue = [], goal = '', named = false, thinking = null, lastOk = null, lastDir = 'e', fails = 0
+  let queue = [], goal = '', named = false, thinking = null, fails = 0, noFoodSaid = false, foodBackoff = 0
   // ask for the next plan in the background, while the current one (or filler) keeps the resident busy
   const think = (s) => {
     if (thinking) return
@@ -500,31 +606,51 @@ ${describe(s, stations)}
 ${memory.join('\n') || '（刚来）'}
 
 定一个接下来的计划：10到20步具体动作，按顺序执行，每步之间会看一下周围再做；做不成的那一步会跳过，接着做下一步。比如先往东走5格，再挖3次橡木，再做木板，再往北走8格找石头。不要重复刚失败的动作。
-只回一个 JSON：{"goal":"这个计划要干成什么（一句话）","plan":[{"action":"move|mine|build|craft|eat","dir":"n|e|s|w|ne|nw|se|sw","steps":3,"block":"方块名","times":1,"item":"东西名","recipe":0}]}`)
+只回一个 JSON：{"goal":"这个计划要干成什么（一句话）","plan":[{"action":"goto|move|mine|build|craft|eat","block":"方块名","x":0,"z":0,"dir":"n|e|s|w|ne|nw|se|sw","steps":3,"times":1,"item":"东西名","recipe":0}]}
+goto 会自动找路：给 block 就走到最近那种方块旁边，给 x、z 就走到那个坐标。要去远处的东西用 goto，不要用 move 瞎走。`)
       const steps = (Array.isArray(ans.plan) ? ans.plan : []).slice(0, 20).flatMap(expand)
       goal = String(ans.goal || '').slice(0, 60)
       queue.push(...steps)
+      const firstMine = steps.find((x) => x.action === 'mine' && byZh(x.block) !== undefined)
+      if (firstMine) target = { t: byZh(firstMine.block), block: firstMine.block }
       console.log(`${p.name} @(${s.pos.join(',')}) ${pct}% plans: ${goal} [${steps.length} steps; ${ans.meta}]`)
       if (!steps.length) { memory.push('没想好要做什么'); console.log(`${p.name}: empty plan ${JSON.stringify(ans).slice(0, 300)}`) }
     })().catch((e) => console.log(`${p.name}: plan failed: ${err(e)}`)).finally(() => { thinking = null })
   }
   // while the model thinks: repeat what just worked, or keep walking
   let stuck = 0
-  const filler = (s) => {
-    if (lastOk?.action === 'mine') return { ...lastOk, times: 1 }
-    if (stuck >= 2) {
-      // walled in: dig the head- or foot-level block in some direction
-      for (const d of Object.keys(DIRS).sort(() => Math.random() - 0.5)) {
-        const [dx, dz] = DIRS[d]
-        for (const dy of [1, 0]) {
-          const c = [s.pos[0] + dx, s.pos[1] + dy, s.pos[2] + dz]
-          const t = local(c)
-          if (solid(t) && t !== BLOCKS.Water && t !== BLOCKS.Bedrock) { lastDir = d; return { action: 'dig', c } }
-        }
-      }
+  let target = null // { t, block }: what the current plan is after; filler works toward it
+  const digToward = (s, d) => {
+    const [dx, dz] = DIRS[d]
+    for (const dy of [1, 0]) {
+      const c = [s.pos[0] + dx, s.pos[1] + dy, s.pos[2] + dz]
+      const t = local(c)
+      if (solid(t) && t !== BLOCKS.Water && t !== BLOCKS.Bedrock) return { action: 'dig', c }
     }
-    return { action: 'move', dir: lastDir, steps: 4 }
+    return null
   }
+  // while the model thinks: keep working on the plan's target, never wander
+  const filler = (s) => {
+    if (!target) return null
+    const near = plan({ action: 'mine', block: target.block }, s, entity)
+    if (typeof near !== 'string') return { action: 'mine', block: target.block, times: 1 }
+    if (stuck >= 2) { const d = Object.keys(DIRS)[Math.floor(Math.random() * 8)]; return digToward(s, d) }
+    return { action: 'goto', t: target.t }
+  }
+
+  // a plan's mine step whose block is out of reach becomes a walk toward the nearest one, then the mine again
+  const reach = (a, s) => {
+    if (a.action !== 'mine') return a
+    const pre = plan(a, s, entity)
+    if (typeof pre !== 'string' || !pre.startsWith('10格内没有')) return a
+    const t = byZh(a.block)
+    const left = a.seekLeft ?? 4
+    if (t === undefined || left <= 0) return a
+    queue.unshift({ ...a, seekLeft: left - 1 })
+    target = { t, block: a.block }
+    return { action: 'goto', t }
+  }
+
 
   await new Promise((r) => setTimeout(r, i * 1500))
   for (;;) {
@@ -542,18 +668,27 @@ ${memory.join('\n') || '（刚来）'}
       } else {
         if (queue.length <= 3) think(s)
         const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
+        // hungry and nothing to eat in the bag: go get food before anything else
+        if (pct < 15 && !s.inv.some((x) => FOOD.has(x.type) || FOOD_SRC.has(x.type)) && queue[0]?.food !== true && Date.now() > foodBackoff) {
+          const src = [...FOOD_SRC].map((t) => ({ t, f: findAll(t, s.pos, 48, 1)[0] })).filter((x) => x.f).sort((x, y) => x.f.d - y.f.d)[0]
+          if (src) {
+            queue.unshift({ action: 'goto', t: src.t, food: true }, { action: 'mine', block: zh(src.t), food: true })
+            console.log(`${p.name}: 体力 ${pct}%，去吃${zh(src.t)} (${src.f.c.join(',')})`)
+          } else if (!noFoodSaid) {
+            noFoodSaid = true
+            memory.push('48格内没有南瓜或西瓜')
+            console.log(`${p.name}: 体力 ${pct}%，48格内没有能吃的东西`)
+          }
+        }
         let a = queue.shift()
         const isFiller = !a
-        if (!a && pct >= 5) a = filler(s)
+        if (a) a = reach(a, s)
+        else a = filler(s)
         const food = s.inv.find((x) => FOOD.has(x.type))
         const soupable = s.inv.find((x) => FOOD_SRC.has(x.type))
         // energy guard: eat (or cook) before it gets dangerous; don't spend the last energy on bare-hand mining
         if (a && pct < 25 && food && a.action !== 'eat') { if (!isFiller) queue.unshift(a); a = { action: 'eat', item: zh(food.type) } }
         else if (a && pct < 25 && soupable && a.action !== 'craft') { if (!isFiller) queue.unshift(a); a = { action: 'craft', recipe: RECIPES.findIndex((r) => r.inputs.length === 1 && ID[r.inputs[0][0]] === soupable.type && r.inputs[0][1] <= soupable.amount) } }
-        else if (a && pct < 12 && a.action === 'mine' && !FOOD_SRC.has(byZh(a.block)) && !s.inv.some((x) => PICKS.has(x.type) || AXES.has(x.type))) {
-          memory.push(`体力只剩 ${pct}%，不敢再徒手挖${a.block}，先找吃的`)
-          a = null
-        }
         if (!a) {
           pause = 3000
         } else {
@@ -561,16 +696,15 @@ ${memory.join('\n') || '（刚来）'}
             const [what, hash] = await step(a, s)
             memory.push(what)
             console.log(`${p.name} @(${s.pos.join(',')})${isFiller ? ' [等计划时]' : ''}: ${what} ${hash}`)
-            if (a.action === 'mine' || a.action === 'move') lastOk = a
-            if (a.action === 'move') { lastDir = String(a.dir || lastDir).toLowerCase(); stuck = 0 }
+            if (a.action === 'move' || a.action === 'goto') stuck = 0
             if (a.action === 'dig') stuck = 1
             fails = 0
             if (!isFiller && !queue.length) memory.push(`计划「${goal}」做完了`)
           } catch (e) {
             memory.push(`${a.action} 没做成：${err(e)}`)
             console.log(`${p.name}: ${a.action}${isFiller ? ' [等计划时]' : ''} failed: ${err(e)}`)
-            if (isFiller || a === lastOk) lastOk = null
-            if (a.action === 'move') { lastDir = Object.keys(DIRS)[Math.floor(Math.random() * 8)]; stuck++ }
+            if (a.action === 'move' || a.action === 'goto') stuck++
+            if (a.food) { foodBackoff = Date.now() + 60_000; queue = queue.filter((x) => !x.food) }
             if (++fails >= 3 && !isFiller) { queue = []; memory.push('连着失败几次，换个计划') }
             if (fails >= 3) fails = 0
             pause = isFiller ? 300 : 500
