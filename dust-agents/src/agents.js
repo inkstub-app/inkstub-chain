@@ -304,6 +304,12 @@ function plan(a, s, entity) {
       if (!p.moves.length) return `${DIRS[dir][2]}边走不过去`
       return ['moveDirections', [entity, p.moves], `往${DIRS[dir][2]}走到 (${p.to.join(',')})`]
     }
+    case 'dig': { // filler: clear the block in front so a stuck resident can walk on
+      const t = local(a.c)
+      if (!solid(t) || t === BLOCKS.Water) return '前面没有要挖的'
+      const tool = s.inv.find((i) => (LOGS.has(t) || LEAVES.has(t) ? AXES : PICKS).has(i.type))
+      return { cands: [a.c], tool, t }
+    }
     case 'mine': {
       const t = byZh(a.block)
       if (t === undefined) return `不认识「${a.block}」`
@@ -496,7 +502,22 @@ ${memory.join('\n') || '（刚来）'}
     })().catch((e) => console.log(`${p.name}: plan failed: ${err(e)}`)).finally(() => { thinking = null })
   }
   // while the model thinks: repeat what just worked, or keep walking
-  const filler = () => (lastOk?.action === 'mine' ? { ...lastOk, times: 1 } : { action: 'move', dir: lastDir, steps: 4 })
+  let stuck = 0
+  const filler = (s) => {
+    if (lastOk?.action === 'mine') return { ...lastOk, times: 1 }
+    if (stuck >= 2) {
+      // walled in: dig the head- or foot-level block in some direction
+      for (const d of Object.keys(DIRS).sort(() => Math.random() - 0.5)) {
+        const [dx, dz] = DIRS[d]
+        for (const dy of [1, 0]) {
+          const c = [s.pos[0] + dx, s.pos[1] + dy, s.pos[2] + dz]
+          const t = local(c)
+          if (solid(t) && t !== BLOCKS.Water && t !== BLOCKS.Bedrock) { lastDir = d; return { action: 'dig', c } }
+        }
+      }
+    }
+    return { action: 'move', dir: lastDir, steps: 4 }
+  }
 
   await new Promise((r) => setTimeout(r, i * 1500))
   for (;;) {
@@ -516,7 +537,7 @@ ${memory.join('\n') || '（刚来）'}
         const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
         let a = queue.shift()
         const isFiller = !a
-        if (!a && pct >= 15) a = filler()
+        if (!a && pct >= 15) a = filler(s)
         const food = s.inv.find((x) => FOOD.has(x.type))
         const soupable = s.inv.find((x) => FOOD_SRC.has(x.type))
         // energy guard: eat (or cook) before it gets dangerous; don't spend the last energy on bare-hand mining
@@ -534,16 +555,18 @@ ${memory.join('\n') || '（刚来）'}
             memory.push(what)
             console.log(`${p.name} @(${s.pos.join(',')})${isFiller ? ' [等计划时]' : ''}: ${what} ${hash}`)
             if (a.action === 'mine' || a.action === 'move') lastOk = a
-            if (a.action === 'move') lastDir = String(a.dir || lastDir).toLowerCase()
+            if (a.action === 'move') { lastDir = String(a.dir || lastDir).toLowerCase(); stuck = 0 }
+            if (a.action === 'dig') stuck = 1
             fails = 0
             if (!isFiller && !queue.length) memory.push(`计划「${goal}」做完了`)
           } catch (e) {
             memory.push(`${a.action} 没做成：${err(e)}`)
             console.log(`${p.name}: ${a.action}${isFiller ? ' [等计划时]' : ''} failed: ${err(e)}`)
             if (isFiller || a === lastOk) lastOk = null
-            if (a.action === 'move') lastDir = Object.keys(DIRS)[Math.floor(Math.random() * 8)]
-            if (++fails >= 3) { queue = []; fails = 0; memory.push('连着失败几次，换个计划') }
-            pause = 500
+            if (a.action === 'move') { lastDir = Object.keys(DIRS)[Math.floor(Math.random() * 8)]; stuck++ }
+            if (++fails >= 3 && !isFiller) { queue = []; memory.push('连着失败几次，换个计划') }
+            if (fails >= 3) fails = 0
+            pause = isFiller ? 300 : 500
           }
         }
         memory.splice(0, Math.max(0, memory.length - 12))
