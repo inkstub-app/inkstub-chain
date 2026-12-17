@@ -184,12 +184,12 @@ async function ask(prompt) {
   const res = await fetch(LLM_URL, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${LLM_KEY}` },
-    body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: prompt }], max_tokens: 800, temperature: 0.9 }),
+    body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: prompt }], max_tokens: 3000, temperature: 0.9 }),
   })
   const d = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(`llm ${res.status}: ${d.error?.message || ''}`.slice(0, 200))
   calls++
-  const text = (d.choices?.[0]?.message?.content || '{}').replace(/<think>[\s\S]*?<\/think>/g, '')
+  const text = (d.choices?.[0]?.message?.content || '{}').replace(/<think>[\s\S]*?(<\/think>|$)/g, '')
   return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1))
 }
 
@@ -206,25 +206,38 @@ const PERSONAS = [
 const rules = () => `这是墨洲，一个建在区块链上的方块世界（DUST 物理规则，谁也改不了）。你是里面的一个居民。
 坐标：x 向东增大，z 向南增大，y 是高度（海平面 52）。
 动作（计划里的每一步是其中一个）：
-- move 方向 n/e/s/w/ne/nw/se/sw 步数1-8：沿地面走，能爬一格高，不能下水。
+- move 方向 n/e/s/w/ne/nw/se/sw 步数1-16：沿地面走一整段路，能爬一格高，不能下水。
 - mine 方块名 次数1-5：挖离你最近的那种方块（10格以内，要露在外面），东西进背包。徒手挖很费体力；有斧头砍木头快，有镐挖石头和矿快。
 - build 东西名：把背包里的一个方块放在你脚边。工作台、熔炉也是这样放下来。
 - craft 配方号：做东西，可做的配方会列出来。有些配方要站在工作台或熔炉旁边（10格以内）。
 - eat 食物名：吃南瓜汤、西瓜冰沙、麦糊恢复体力。
-体力用完会死，死了会在别处重生，背包清空。`
+- 体力：走路很省；徒手挖一次大约花 1% 体力，有工具省很多；做东西、放方块也花一点。体力用完会死，背包清空。
+- 食物：南瓜做南瓜汤、西瓜做西瓜冰沙（徒手就能做，各回约 4% 体力），16 小麦做麦糊。体力低于 40% 时，计划里要先去找南瓜或西瓜、做成食物吃掉；身上随时留一两份食物。`
 
+const FOOD_SRC = new Set([ID.Pumpkin, ID.Melon])
+function nearestFood(pos, r = 40) {
+  let best = null
+  for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) for (let dy = -10; dy <= 10; dy++) {
+    const c = [pos[0] + dx, pos[1] + dy, pos[2] + dz]
+    if (!FOOD_SRC.has(local(c))) continue
+    const d = dx * dx + dz * dz
+    if (!best || d < best.d) best = { c, d, t: local(c) }
+  }
+  return best
+}
 function describe(s, stations) {
   const sur = surroundings(s.pos)
   const kinds = [...sur.entries()].filter(([t]) => t !== BLOCKS.Water)
     .sort((a, b) => a[1].d - b[1].d).slice(0, 18)
     .map(([t, b]) => `${zh(t)}在${way(b.c[0] - s.pos[0], b.c[2] - s.pos[2])}${b.c[1] - s.pos[1] > 1 ? `、高${b.c[1] - s.pos[1]}格` : b.c[1] - s.pos[1] < -1 ? `、低${s.pos[1] - b.c[1]}格` : ''}`)
   const water = sur.get(BLOCKS.Water)
-  const dirs = Object.entries(DIRS).map(([k, [, , n]]) => { const p = path(s.pos, k, 8); return `${n}${p.moves.length ? `能走${Math.max(Math.abs(p.to[0] - s.pos[0]), Math.abs(p.to[2] - s.pos[2]))}格` : '走不了'}` })
+  const dirs = Object.entries(DIRS).map(([k, [, , n]]) => { const p = path(s.pos, k, 16); return `${n}${p.moves.length ? `能走${Math.max(Math.abs(p.to[0] - s.pos[0]), Math.abs(p.to[2] - s.pos[2]))}格` : '走不了'}` })
   const near = stations.filter((st) => dist2(st.c, [s.pos[0], s.pos[1] + 1, s.pos[2]]) <= 100).map((st) => zh(st.type))
   return [
     `附近（最近的）：${kinds.join('；') || '空旷'}${water ? `；水在${way(water.c[0] - s.pos[0], water.c[2] - s.pos[2])}` : ''}`,
     `各方向：${dirs.join('，')}`,
     near.length ? `身边有：${[...new Set(near)].join('、')}` : '身边没有工作台或熔炉',
+    (() => { const f = nearestFood(s.pos); return f ? `最近的食物来源：${zh(f.t)}在${way(f.c[0] - s.pos[0], f.c[2] - s.pos[2])}` : '40格内没有南瓜或西瓜，要走远一点找' })(),
   ].join('\n')
 }
 
@@ -271,7 +284,7 @@ function plan(a, s, entity) {
     case 'move': {
       const dir = String(a.dir || '').toLowerCase()
       if (!DIRS[dir]) return '方向不对'
-      const p = path(s.pos, dir, Math.max(1, Math.min(8, Number(a.steps) || 3)))
+      const p = path(s.pos, dir, Math.max(1, Math.min(16, Number(a.steps) || 3)))
       if (!p.moves.length) return `${DIRS[dir][2]}边走不过去`
       return ['moveDirections', [entity, p.moves], `往${DIRS[dir][2]}走到 (${p.to.join(',')})`]
     }
@@ -382,10 +395,9 @@ async function live(i) {
     return [what, hash]
   }
 
-  // a plan step from the model, expanded into small visible actions (a long walk = several 2-column moves)
+  // a plan step from the model; mine ×n becomes n mines, a walk stays one tx with the whole path
   const expand = (a) => {
-    const n = Math.max(1, Math.min(8, Number(a.times || a.steps) || 1))
-    if (a.action === 'move') return Array.from({ length: Math.ceil(n / 2) }, (_, k) => ({ ...a, steps: Math.min(2, n - 2 * k) }))
+    const n = Math.max(1, Math.min(8, Number(a.times) || 1))
     if (a.action === 'mine') return Array.from({ length: Math.min(n, 5) }, () => a)
     return [a]
   }
@@ -394,7 +406,7 @@ async function live(i) {
   let queue = [], goal = ''
   await new Promise((r) => setTimeout(r, i * (TICK / PERSONAS.length)))
   for (;;) {
-    let pause = 5000 + Math.random() * 5000
+    let pause = 1500 + Math.random() * 1000
     try {
       const s = await state(entity)
       if (!s || s.energy === 0n) {
@@ -427,10 +439,21 @@ ${memory.join('\n') || '（刚来）'}
           goal = String(ans.goal || '').slice(0, 60)
           queue = (Array.isArray(ans.plan) ? ans.plan : []).slice(0, 8).flatMap(expand)
           console.log(`${p.name} @(${s.pos.join(',')}) ${pct}% plans: ${goal} [${queue.length} steps]`)
-          if (!queue.length) memory.push('没想好要做什么')
+          if (!queue.length) { memory.push('没想好要做什么'); console.log(`${p.name}: empty plan ${JSON.stringify(ans).slice(0, 200)}`) }
         }
       } else {
-        const a = queue.shift()
+        let a = queue.shift()
+        const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
+        const food = s.inv.find((x) => FOOD.has(x.type))
+        const soupable = s.inv.find((x) => FOOD_SRC.has(x.type))
+        // energy guard: eat (or cook) before it gets dangerous; don't spend the last energy on bare-hand mining
+        if (pct < 25 && food && a.action !== 'eat') { queue.unshift(a); a = { action: 'eat', item: zh(food.type) } }
+        else if (pct < 25 && soupable && a.action !== 'craft') { queue.unshift(a); a = { action: 'craft', recipe: RECIPES.findIndex((r) => r.inputs.length === 1 && ID[r.inputs[0][0]] === soupable.type && r.inputs[0][1] <= soupable.amount) } }
+        else if (pct < 12 && a.action === 'mine' && !FOOD_SRC.has(byZh(a.block)) && !s.inv.some((x) => PICKS.has(x.type) || AXES.has(x.type))) {
+          memory.push(`体力只剩 ${pct}%，不敢再徒手挖${a.block}，先找吃的`)
+          queue = []
+          continue
+        }
         try {
           const [what, hash] = await step(a, s)
           memory.push(what)
