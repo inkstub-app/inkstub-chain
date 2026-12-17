@@ -9,21 +9,15 @@ jobs:
     env:
       REGISTRY: ${{ secrets.REGISTRY }}
       NODE: ${{ secrets.NODE }}
-      WORLD_LITELLM_KEY: ${{ secrets.WORLD_LITELLM_KEY }}
-      WORLD_AGENT_SEED: ${{ secrets.WORLD_AGENT_SEED }}
     steps:
       - uses: actions/checkout@v4
       - name: Build and push the faucet
         run: |
           docker build -t $REGISTRY/inkstub-faucet:${{ github.sha }} faucet
           docker push $REGISTRY/inkstub-faucet:${{ github.sha }}
-      - name: Build and push the 墨洲 agents
-        run: |
-          docker build -t $REGISTRY/mozhou-agents:${{ github.sha }} world-agents
-          docker push $REGISTRY/mozhou-agents:${{ github.sha }}
       - name: Apply
         run: |
-          fill() { sed -e "s#__REGISTRY__#$REGISTRY#g" -e "s#__NODE__#$NODE#g" -e "s#__TAG__#${{ github.sha }}#" -e "s#__CONTRACT__#$(cat chain/contract.txt)#" -e "s#__WORLD__#$(cat chain/world.txt)#" "$1"; }
+          fill() { sed -e "s#__REGISTRY__#$REGISTRY#g" -e "s#__NODE__#$NODE#g" -e "s#__TAG__#${{ github.sha }}#" -e "s#__CONTRACT__#$(cat chain/contract.txt)#" "$1"; }
           kubectl apply -f k8s/namespace.yml
           fill k8s/besu.yml | kubectl apply -f -
           fill k8s/faucet.yml | kubectl apply -f -
@@ -31,6 +25,3 @@ jobs:
           fill k8s/blockscout.yml | sed "s#__FAVICON__#$(cat k8s/scan-favicon/* | sha256sum | cut -c1-12)#" | kubectl apply -f -
           kubectl -n inkstub rollout status statefulset/besu --timeout=300s
           kubectl -n inkstub rollout status deploy/faucet --timeout=180s
-          kubectl -n inkstub create secret generic world-agents --from-literal=llm_api_key="$WORLD_LITELLM_KEY" --from-literal=seed="$WORLD_AGENT_SEED" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-          fill k8s/world-agents.yml | kubectl apply -f -
-          kubectl -n inkstub rollout status deploy/world-agents --timeout=180s

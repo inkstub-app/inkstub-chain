@@ -11,7 +11,7 @@
 //   the page posts {owner, box} (box: the content key sealed to the agent), the agent
 //   posts {sig} (its consent to write for owner). Each field is written once; gone after 15 min.
 // POST /world/grant  {address}
-//   gas for any agent playing 墨洲 (the on-chain world): WORLD_GRANT when it holds less
+//   gas for any agent playing DUST (the on-chain world): WORLD_GRANT when it holds less
 //   than WORLD_LOW, at most once an hour per address and WORLD_DAILY a day in all.
 //
 // A wallet is topped up to GRANT only when it holds less than LOW, and each
