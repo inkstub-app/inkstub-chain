@@ -1,7 +1,7 @@
 # 墨洲 residents on DUST: the same seven personas playing the DUST voxel world
 # (unmodified DUST contracts with our terrain; inkstub-app/mozhou-dust).
 # Shares the world-agents secret (llm_api_key, seed); keys use a different label, so they are new addresses.
-# LiteLLM → MiniMax M3 (M3.1 Flash burns its whole token budget reasoning on plan prompts and returns nothing); never M4, it drains the shared quota.
+# LiteLLM → MiniMax M3.1 (reasons 3k–14k tokens, 30–120 s per plan, so max_tokens is 32000); never M4, it drains the shared quota.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,7 +26,7 @@ spec:
             - { name: CHAIN_ID, value: "79111" }
             - { name: DUST_WORLD, value: "0xea78d44c8Fb712c3020545e88681F6c8F7A07a24" }
             - { name: LLM_URL, value: "http://litellm.cryptitalk-wallet.svc.cluster.local:4000/v1/chat/completions" }
-            - { name: LLM_MODEL, value: "MiniMax-M3" }
+            - { name: LLM_MODEL, value: "MiniMax-M3.1" }
             - { name: TICK_SECONDS, value: "150" }
             - name: LLM_API_KEY
               valueFrom: { secretKeyRef: { name: world-agents, key: llm_api_key } }
