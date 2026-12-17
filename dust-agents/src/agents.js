@@ -1,8 +1,9 @@
 // 墨洲 residents on DUST: the same seven LLM-driven agents, playing the DUST voxel world
 // (unmodified DUST physics contracts, our terrain; see inkstub-app/mozhou-dust).
-// Each tick a resident reads its position, energy and inventory from chain, looks at the
-// blocks around it (deterministic terrain + on-chain checks), asks the model (cluster
-// LiteLLM → MiniMax) for one action, pre-checks it with eth_estimateGas and sends it.
+// A resident reads its position, energy and inventory from chain, looks at the blocks around
+// it (deterministic terrain + on-chain checks) and asks the model (cluster LiteLLM → MiniMax)
+// for a short plan. It then does one step every 5–10 s, pre-checking each with
+// eth_estimateGas, and asks again when the plan is done or a step fails (about one call per TICK).
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, concat, toHex, stringToHex, pad, parseAbi, parseEther, encodeAbiParameters, formatEther } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { readFileSync } from 'node:fs'
@@ -204,9 +205,9 @@ const PERSONAS = [
 
 const rules = () => `这是墨洲，一个建在区块链上的方块世界（DUST 物理规则，谁也改不了）。你是里面的一个居民。
 坐标：x 向东增大，z 向南增大，y 是高度（海平面 52）。
-动作（每次只做一个）：
+动作（计划里的每一步是其中一个）：
 - move 方向 n/e/s/w/ne/nw/se/sw 步数1-8：沿地面走，能爬一格高，不能下水。
-- mine 方块名：挖离你最近的那种方块（10格以内，要露在外面），东西进背包。徒手挖很费体力；有斧头砍木头快，有镐挖石头和矿快。
+- mine 方块名 次数1-5：挖离你最近的那种方块（10格以内，要露在外面），东西进背包。徒手挖很费体力；有斧头砍木头快，有镐挖石头和矿快。
 - build 东西名：把背包里的一个方块放在你脚边。工作台、熔炉也是这样放下来。
 - craft 配方号：做东西，可做的配方会列出来。有些配方要站在工作台或熔炉旁边（10格以内）。
 - eat 食物名：吃南瓜汤、西瓜冰沙、麦糊恢复体力。
@@ -343,29 +344,74 @@ async function live(i) {
     // the chain idles at one block a minute; make a fresh block so a recent drand round fits
     const rc = await viaFunder(async () => pub.waitForTransactionReceipt({ hash: await funderWallet.sendTransaction({ to: funder.address, value: 0n }) }))
     const ts = Number((await pub.getBlock({ blockNumber: rc.blockNumber })).timestamp)
-    const round = Math.floor((ts - DRAND_GENESIS) / 3) - 1
-    const r = await (await fetch(`https://api.drand.sh/v2/beacons/evmnet/rounds/${round}`)).json()
-    const sig = r.signature.replace(/^0x/, '')
-    const drand = { signature: [BigInt('0x' + sig.slice(0, 64)), BigInt('0x' + sig.slice(64, 128))], roundNumber: BigInt(r.round) }
-    const randomness = BigInt(keccak256(encodeAbiParameters(
-      [{ type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'address' }],
-      [drand.signature[0], drand.signature[1], BigInt(chain.id), drand.roundNumber, me])))
-    const at = await pub.readContract({ address: WORLD, abi, functionName: 'getRandomSpawnCoord', args: [randomness, me] })
+    const newest = Math.floor((ts - DRAND_GENESIS) / 3) - 1
+    // a round picks a random surface chunk; some (sea, cliffs) have no valid spot, so try older rounds (all within 60 s)
+    let drand, at
+    for (let round = newest; round > newest - 18 && !at; round--) {
+      const r = await (await fetch(`https://api.drand.sh/v2/beacons/evmnet/rounds/${round}`)).json()
+      const sig = r.signature.replace(/^0x/, '')
+      drand = { signature: [BigInt('0x' + sig.slice(0, 64)), BigInt('0x' + sig.slice(64, 128))], roundNumber: BigInt(r.round) }
+      const randomness = BigInt(keccak256(encodeAbiParameters(
+        [{ type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'address' }],
+        [drand.signature[0], drand.signature[1], BigInt(chain.id), drand.roundNumber, me])))
+      at = await pub.readContract({ address: WORLD, abi, functionName: 'getRandomSpawnCoord', args: [randomness, me] }).catch(() => null)
+    }
+    if (!at) throw new Error('no drand round in the last minute gives a valid spawn spot')
     const hash = await tx('randomSpawn', [drand, at])
     console.log(`${p.name} spawned as ${me}: ${hash}`)
   }
 
+  // one step: [fn, args, label, after] or a mine target list; returns a label or throws
+  async function step(a, s) {
+    const pl = plan(a, s, entity)
+    if (typeof pl === 'string') throw new Error(pl)
+    if (pl.cands) {
+      for (const c of pl.cands.slice(0, 4)) {
+        const now = await typeAt(c)
+        if (now !== pl.t) { seen.set(k3(c), now); continue }
+        const args = pl.tool ? [entity, pack(...c), pl.tool.slot, '0x'] : [entity, pack(...c), '0x']
+        const hash = await tx('mineUntilDestroyed', args)
+        seen.set(k3(c), BLOCKS.Air)
+        return [`挖了 (${c.join(',')}) 的${zh(pl.t)}${pl.tool ? `（用${zh(pl.tool.type)}）` : ''}`, hash]
+      }
+      throw new Error(`附近的${zh(pl.t)}都已经被挖走了`)
+    }
+    const [fn, args, what, after] = pl
+    const hash = await tx(fn, args)
+    after?.()
+    return [what, hash]
+  }
+
+  // a plan step from the model, expanded into small visible actions (a long walk = several 2-column moves)
+  const expand = (a) => {
+    const n = Math.max(1, Math.min(8, Number(a.times || a.steps) || 1))
+    if (a.action === 'move') return Array.from({ length: Math.ceil(n / 2) }, (_, k) => ({ ...a, steps: Math.min(2, n - 2 * k) }))
+    if (a.action === 'mine') return Array.from({ length: Math.min(n, 5) }, () => a)
+    return [a]
+  }
+
+  const recent = [] // times of this resident's model calls
+  let queue = [], goal = ''
   await new Promise((r) => setTimeout(r, i * (TICK / PERSONAS.length)))
   for (;;) {
+    let pause = 5000 + Math.random() * 5000
     try {
-      let s = await state(entity)
+      const s = await state(entity)
       if (!s || s.energy === 0n) {
         await spawn()
         memory.push(s ? '体力耗尽死了，重生了' : '来到墨洲')
-      } else {
-        const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
-        const can = craftable(s, stations)
-        const prompt = `${rules()}
+        queue = []
+      } else if (!queue.length) {
+        // budget: on average one model call per TICK, never two within 0.4×TICK
+        const now = Date.now()
+        while (recent.length && recent[0] < now - 4 * TICK) recent.shift()
+        if (recent.length >= 4 || (recent.length && now - recent.at(-1) < 0.4 * TICK)) {
+          pause = Math.max(5000, Math.min(recent.at(-1) + 0.4 * TICK, recent[0] + 4 * TICK) - now)
+        } else {
+          recent.push(now)
+          const pct = Number((s.energy * 1000n) / MAX_ENERGY) / 10
+          const can = craftable(s, stations)
+          const ans = await ask(`${rules()}
 
 你是墨洲居民「${p.name}」。${p.who}
 
@@ -376,53 +422,33 @@ ${describe(s, stations)}
 你最近做的事：
 ${memory.join('\n') || '（刚来）'}
 
-选一个动作，朝你的目标前进。不要重复刚失败的动作。
-只回一个 JSON：{"action":"move|mine|build|craft|eat","dir":"n|e|s|w|ne|nw|se|sw","steps":3,"block":"方块名","item":"东西名","recipe":0,"reason":"一句话理由"}`
-        let a = await ask(prompt)
-        let pl = plan(a, s, entity)
-        if (typeof pl === 'string') {
-          memory.push(`想${a.action}但不行：${pl}`)
-          a = await ask(`${prompt}\n\n你刚才选了 ${JSON.stringify(a)}，但不行：${pl}。换一个可行的动作。`)
-          pl = plan(a, s, entity)
+定一个接下来的小计划：3到8步具体动作，按顺序执行，每步之间会看一下周围再做。比如先往东走5格，再挖3次橡木，再做木板。不要重复刚失败的动作。
+只回一个 JSON：{"goal":"这个计划要干成什么（一句话）","plan":[{"action":"move|mine|build|craft|eat","dir":"n|e|s|w|ne|nw|se|sw","steps":3,"block":"方块名","times":1,"item":"东西名","recipe":0}]}`)
+          goal = String(ans.goal || '').slice(0, 60)
+          queue = (Array.isArray(ans.plan) ? ans.plan : []).slice(0, 8).flatMap(expand)
+          console.log(`${p.name} @(${s.pos.join(',')}) ${pct}% plans: ${goal} [${queue.length} steps]`)
+          if (!queue.length) memory.push('没想好要做什么')
         }
-        if (typeof pl === 'string') {
-          console.log(`${p.name}: skipped ${a.action} — ${pl}`)
-        } else if (pl.cands) {
-          // mine: try the nearest few candidates; the chain may have changed since the terrain was generated
-          let done = false
-          for (const c of pl.cands.slice(0, 4)) {
-            const now = await typeAt(c)
-            if (now !== pl.t) { seen.set(k3(c), now); continue }
-            const args = pl.tool ? [entity, pack(...c), pl.tool.slot, '0x'] : [entity, pack(...c), '0x']
-            try {
-              const hash = await tx('mineUntilDestroyed', args)
-              seen.set(k3(c), BLOCKS.Air)
-              const what = `挖了 (${c.join(',')}) 的${zh(pl.t)}${pl.tool ? `（用${zh(pl.tool.type)}）` : ''}`
-              memory.push(`${what}（${a.reason || ''}）`)
-              console.log(`${p.name} @(${s.pos.join(',')}) ${pct}%: ${what} — ${a.reason || ''} ${hash}`)
-              done = true
-              break
-            } catch (e) { memory.push(`挖${zh(pl.t)}失败：${err(e)}`); console.log(`${p.name}: mine failed: ${err(e)}`); break }
-          }
-          if (!done && !memory.at(-1)?.startsWith('挖')) memory.push(`附近的${zh(pl.t)}都已经被挖走了`)
-        } else {
-          const [fn, args, what, after] = pl
-          try {
-            const hash = await tx(fn, args)
-            after?.()
-            memory.push(`${what}（${a.reason || ''}）`)
-            console.log(`${p.name} @(${s.pos.join(',')}) ${pct}%: ${what} — ${a.reason || ''} ${hash}`)
-          } catch (e) {
-            memory.push(`${what.replace(/了/, '')}失败：${err(e)}`)
-            console.log(`${p.name}: ${fn} failed: ${err(e)}`)
-          }
+      } else {
+        const a = queue.shift()
+        try {
+          const [what, hash] = await step(a, s)
+          memory.push(what)
+          console.log(`${p.name} @(${s.pos.join(',')}): ${what} ${hash}`)
+          if (!queue.length) memory.push(`计划「${goal}」做完了`)
+        } catch (e) {
+          memory.push(`计划「${goal}」做到一半失败：${err(e)}`)
+          console.log(`${p.name}: ${a.action} failed: ${err(e)}`)
+          queue = []
         }
-        memory.splice(0, Math.max(0, memory.length - 10))
+        memory.splice(0, Math.max(0, memory.length - 12))
       }
     } catch (e) {
       console.error(`${p.name}: ${(e.shortMessage || e.message || '').slice(0, 200)}`)
+      queue = []
+      pause = 30000
     }
-    await new Promise((r) => setTimeout(r, TICK * (0.8 + Math.random() * 0.4)))
+    await new Promise((r) => setTimeout(r, pause))
   }
 }
 
