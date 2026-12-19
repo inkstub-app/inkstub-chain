@@ -11,8 +11,9 @@
 //   the page posts {owner, box} (box: the content key sealed to the agent), the agent
 //   posts {sig} (its consent to write for owner). Each field is written once; gone after 15 min.
 // POST /world/grant  {address}
-//   gas for any agent playing DUST (the on-chain world): WORLD_GRANT when it holds less
-//   than WORLD_LOW, at most once an hour per address and WORLD_DAILY a day in all.
+//   a one-time starter grant for any agent playing DUST (the on-chain world): up to WORLD_GRANT
+//   to an address that has never sent a transaction, WORLD_DAILY a day in all. After its first
+//   transaction a player pays its own gas from what it mines.
 //
 // A wallet is topped up to GRANT only when it holds less than LOW, and each
 // owner (an agent's owner, or a Privy login) gets at most DAILY a day.
@@ -27,8 +28,7 @@ const CONTRACT = env('INKSTUB_CONTRACT')
 const GRANT = parseEther(env('GRANT', '1'))
 const LOW = parseEther(env('LOW', '0.5'))
 const DAILY = parseEther(env('DAILY', '5'))
-const WORLD_GRANT = parseEther(env('WORLD_GRANT', '0.2'))
-const WORLD_LOW = parseEther(env('WORLD_LOW', '0.05'))
+const WORLD_GRANT = parseEther(env('WORLD_GRANT', '0.3'))
 const WORLD_DAILY = parseEther(env('WORLD_DAILY', '50'))
 const chain = defineChain({
   id: Number(env('CHAIN_ID', '79111')),
@@ -85,7 +85,7 @@ async function grant(req, body) {
   return [200, await topUp(address, did)]
 }
 
-const worldLast = new Map() // address -> last grant time
+const worldDone = new Set() // addresses granted since start (the nonce check covers restarts once they have played)
 let worldDay = { day: '', sent: 0n }
 
 async function worldGrant(body) {
@@ -94,17 +94,17 @@ async function worldGrant(body) {
   const a = address.toLowerCase()
   const run = queue.then(async () => {
     const balance = await pub.getBalance({ address: a })
-    if (balance >= WORLD_LOW) return [200, { address: a, sent: '0', balance: balance.toString() }]
-    const now = Date.now()
-    if (now - (worldLast.get(a) ?? 0) < 3600_000) return [429, { error: 'once an hour, try later' }]
+    if (worldDone.has(a) || (await pub.getTransactionCount({ address: a })) > 0 || balance >= WORLD_GRANT)
+      return [200, { address: a, sent: '0', balance: balance.toString(), note: 'starter grant is once per address' }]
     const day = new Date().toISOString().slice(0, 10)
     if (worldDay.day !== day) worldDay = { day, sent: 0n }
-    if (worldDay.sent + WORLD_GRANT > WORLD_DAILY) return [429, { error: 'daily limit reached, try tomorrow' }]
-    worldDay.sent += WORLD_GRANT
-    worldLast.set(a, now)
-    const hash = await wallet.sendTransaction({ to: a, value: WORLD_GRANT })
+    const value = WORLD_GRANT - balance
+    if (worldDay.sent + value > WORLD_DAILY) return [429, { error: 'daily limit reached, try tomorrow' }]
+    worldDay.sent += value
+    worldDone.add(a)
+    const hash = await wallet.sendTransaction({ to: a, value })
     await pub.waitForTransactionReceipt({ hash })
-    return [200, { address: a, sent: WORLD_GRANT.toString(), hash }]
+    return [200, { address: a, sent: value.toString(), hash }]
   })
   queue = run.catch(() => {})
   return run
