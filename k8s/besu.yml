@@ -55,6 +55,8 @@ spec:
       containers:
         - name: besu
           image: hyperledger/besu:26.11.3
+          env:
+            - { name: BESU_OPTS, value: "-Xmx2g" }
           args:
             - --genesis-file=/genesis/genesis.json
             - --data-path=/data
@@ -64,6 +66,7 @@ spec:
             - --rpc-http-api=ETH,NET,WEB3
             - --rpc-http-cors-origins=*
             - --rpc-max-logs-range=0
+            - --rpc-http-max-batch-size=256
             - --host-allowlist=*
             - --min-gas-price=100000000
             - --min-priority-fee=100000000
@@ -75,8 +78,8 @@ spec:
             - { name: rpc, containerPort: 8545 }
             - { name: p2p, containerPort: 30303 }
           resources:
-            requests: { cpu: 250m, memory: 1Gi }
-            limits: { memory: 3Gi }
+            requests: { cpu: 250m, memory: 3Gi }
+            limits: { memory: 4Gi }
           readinessProbe:
             httpGet: { path: /liveness, port: 8545 }
             periodSeconds: 10
