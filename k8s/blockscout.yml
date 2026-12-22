@@ -67,6 +67,8 @@ spec:
             - { name: ETHEREUM_JSONRPC_VARIANT, value: besu }
             - { name: ETHEREUM_JSONRPC_HTTP_URL, value: "http://besu:8545" }
             - { name: ETHEREUM_JSONRPC_TRACE_URL, value: "http://besu:8545" }
+            # Besu keeps only the last 512 blocks of state; without this, older balances are retried forever.
+            - { name: ETHEREUM_JSONRPC_DISABLE_ARCHIVE_BALANCES, value: "true" }
             - { name: CHAIN_ID, value: "79111" }
             - { name: COIN, value: INKSTUB }
             - { name: COIN_NAME, value: INKSTUB }
