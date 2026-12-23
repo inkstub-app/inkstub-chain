@@ -67,6 +67,7 @@ spec:
             - --rpc-http-cors-origins=*
             - --rpc-max-logs-range=0
             - --rpc-http-max-batch-size=256
+            - --rpc-http-max-active-connections=1000
             - --host-allowlist=*
             - --min-gas-price=100000000
             - --min-priority-fee=100000000
