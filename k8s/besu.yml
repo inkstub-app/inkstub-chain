@@ -56,7 +56,7 @@ spec:
         - name: besu
           image: hyperledger/besu:26.11.3
           env:
-            - { name: BESU_OPTS, value: "-Xmx2g" }
+            - { name: BESU_OPTS, value: "-Xmx3g" }
           args:
             - --genesis-file=/genesis/genesis.json
             - --data-path=/data
@@ -78,8 +78,8 @@ spec:
             - { name: rpc, containerPort: 8545 }
             - { name: p2p, containerPort: 30303 }
           resources:
-            requests: { cpu: 250m, memory: 1Gi }
-            limits: { memory: 4Gi }
+            requests: { cpu: 250m, memory: 2Gi }
+            limits: { memory: 6Gi }
           readinessProbe:
             httpGet: { path: /liveness, port: 8545 }
             periodSeconds: 10
