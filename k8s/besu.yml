@@ -73,6 +73,7 @@ spec:
             - --min-priority-fee=100000000
             - --tx-pool-min-gas-price=100000000
             - --target-gas-limit=120000000
+            - --api-gas-price-max=2000000000
             - --sync-mode=FULL
             - --data-storage-format=BONSAI
             - --logging=INFO
